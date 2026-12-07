@@ -522,6 +522,30 @@ mod tests {
         }
     }
 
+    /// Observe that a released store directory is re-acquirable.
+    ///
+    /// The last in-process holder releases the writer lock synchronously, but a
+    /// directory can also be held by a spawned child process that has exited
+    /// without being fully torn down yet, so observe the release against a
+    /// deadline instead of requiring it to be visible at one instant. Any error
+    /// other than contention fails immediately: a bounded wait must not hide a
+    /// genuinely retained lock or a corrupt identity behind a retry loop.
+    fn wait_for_release(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match StoreDirectory::open(path, None) {
+                Ok(_) => return,
+                Err(StoreError::Busy) => {}
+                Err(other) => panic!("released store directory is not re-acquirable: {other:?}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "store directory still busy 10s after its last holder dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn identity_golden_layout_and_crc_coverage() {
         let incarnation = test_incarnation(5);
@@ -604,7 +628,7 @@ mod tests {
             Err(StoreError::Busy)
         ));
         drop(store);
-        assert!(StoreDirectory::open(directory.path(), None).is_ok());
+        wait_for_release(directory.path());
     }
 
     #[test]
@@ -689,7 +713,7 @@ mod tests {
             Err(StoreError::Busy)
         ));
         drop(lease);
-        assert!(StoreDirectory::open(directory.path(), None).is_ok());
+        wait_for_release(directory.path());
     }
 
     #[test]
@@ -711,7 +735,7 @@ mod tests {
             Err(StoreError::Busy)
         ));
         drop(clone);
-        assert!(StoreDirectory::open(directory.path(), None).is_ok());
+        wait_for_release(directory.path());
     }
 
     #[test]
@@ -759,6 +783,15 @@ mod tests {
         child: Child,
         stdin: ChildStdin,
         stdout: BufReader<ChildStdout>,
+    }
+
+    impl Drop for ChildProc {
+        fn drop(&mut self) {
+            // A panicking or failing test must not leave a child blocked on
+            // stdin holding a store lock after the parent stops watching it.
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
     }
 
     fn spawn_child(directory: &Path, mode: &str) -> ChildProc {
@@ -892,7 +925,7 @@ mod tests {
         ));
         release(&mut child);
         assert_eq!(child.child.wait().expect("child exits").code(), Some(0));
-        assert!(StoreDirectory::open(directory.path(), None).is_ok());
+        wait_for_release(directory.path());
     }
 
     #[test]
