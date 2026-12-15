@@ -21,6 +21,8 @@ inspect source for current behavior. Kernel work follows
 - SERIALIZABLE is the reference correctness protocol, not a selected SQL default.
   Exact queries cannot silently use stale projections. Shared algorithms do not
   give standalone Vector/OLAP products SQL atomicity.
+- The workspace tracks Rust `stable` through `rust-toolchain.toml`. Use
+  `fearless_simd` for explicit SIMD, not nightly `std::simd`.
 
 ## Verification
 
