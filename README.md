@@ -16,6 +16,15 @@ Known integrity and resource-boundary gaps make the current preview
 unsuitable for untrusted clients or irreplaceable data. See the
 [known limitations](docs/gap-register.md).
 
+## Looking for the embedded vector database?
+
+The `omendb` 0.0.37 packages on npm, PyPI and crates.io are the **legacy
+embedded vector database**, not this relational server. Their installation
+instructions and APIs do not apply to this checkout. The separate
+[OmenDB Vector](https://github.com/omendb/omendb-vector) project is a
+new implementation, not a verified upgrade path. Keep an untouched copy
+of existing data and use a fresh directory for experiments.
+
 ## Run the server
 
 From a checkout with Rust installed:
