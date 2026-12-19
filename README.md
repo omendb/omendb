@@ -20,9 +20,8 @@ unsuitable for untrusted clients or irreplaceable data. See the
 
 The `omendb` 0.0.37 packages on npm, PyPI and crates.io are the **legacy
 embedded vector database**, not this relational server. Their installation
-instructions and APIs do not apply to this checkout. The separate
-[OmenDB Vector](https://github.com/omendb/omendb-vector) project is a
-new implementation, not a verified upgrade path. Keep an untouched copy
+instructions and APIs do not apply to this checkout. There is no verified
+upgrade path from the vector database to this server. Keep an untouched copy
 of existing data and use a fresh directory for experiments.
 
 ## Run the server
