@@ -6,16 +6,14 @@
 //! MVCC, WAL, buffered indexes/pages/extents, checkpoint and recovery.
 //! SQL-specific semantics and codecs must not migrate into the SeerDB crate.
 //!
-//! The current developer preview still includes a generation-based SeerDB
-//! backend and a bounded SQL/wire implementation. It is not yet the target
-//! concurrent, restart-safe native relational engine.
+//! Work in progress. The server uses generation-based SeerDB and supports a
+//! subset of SQL over PostgreSQL wire. Integrated vector and text search
+//! are design goals, not features of this preview.
 
 mod arithmetic;
 mod authorization;
-mod fault;
 mod model;
 mod morsel;
-mod packed;
 mod relational;
 mod relational_database;
 mod row_identity;
@@ -30,13 +28,11 @@ mod sql_dump;
 mod sql_types;
 
 pub use authorization::{AuthorizationView, Principal, PrincipalId};
-pub use fault::{FailOnce, FaultInjector, FaultPoint, NoFaults};
-pub use model::{CommitId, IndexId, Key, Mutation, StorageIdentity};
+pub use model::{CommitId, IndexId, Key};
 pub use morsel::{
     AggregateAccumulator, AggregateKind, AggregateSpec, AnalyticalExecutor, AnalyticalQuery,
     AnalyticalResult, DEFAULT_MORSEL_SIZE, MorselBatch, MorselScanner,
 };
-pub use packed::{PACKED_PAGE_BYTES, PackBudget, PackReport, PackedPage, PackedRange, pack_sorted};
 pub use relational::{
     ArithmeticOperator, Catalog, ColumnDefinition, ColumnId, ColumnType, ConstraintId,
     ConstraintTiming, ForeignKeyDefinition, IndexDefinition, IndexExpression, IndexKeyPart,
@@ -121,8 +117,6 @@ pub enum DbError {
         artifact: &'static str,
         reason: String,
     },
-    #[error("injected failure at {0:?}")]
-    InjectedFailure(FaultPoint),
     #[error("commit IDs must be monotonic: current {current}, proposed {proposed}")]
     NonMonotonicCommit { current: u64, proposed: u64 },
     #[error("snapshot {0} is not retained or current")]
@@ -291,14 +285,14 @@ impl DbError {
                 TransactionErrorClass::Corruption
             }
             Self::Io { .. } | Self::StorageIo { .. } => TransactionErrorClass::Io,
-            Self::InjectedFailure(_) | Self::Storage { .. } => TransactionErrorClass::Storage,
+            Self::Storage { .. } => TransactionErrorClass::Storage,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DbError, FaultPoint, TransactionErrorClass};
+    use super::{DbError, TransactionErrorClass};
 
     #[test]
     fn transaction_error_classification_preserves_recovery_actions() {
@@ -350,7 +344,11 @@ mod tests {
             TransactionErrorClass::Corruption
         );
         assert_eq!(
-            DbError::InjectedFailure(FaultPoint::BeforeWalAppend).transaction_class(),
+            DbError::Storage {
+                operation: "read",
+                reason: "backend error".to_owned(),
+            }
+            .transaction_class(),
             TransactionErrorClass::Storage
         );
     }

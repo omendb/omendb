@@ -1,13 +1,10 @@
-# seerdb
+# SeerDB
 
-Generic durable ordered byte-KV storage engine for Rust consumers. Written in Rust and maintained as an independently versioned crate in the OmenDB workspace. SeerDB is a storage foundation, not a SQL engine or an embedded-only product.
+**Work in progress.** SeerDB is OmenDB’s transaction and storage kernel.
+The Rust crate exposes ordered byte keys and values without depending on SQL.
+The server uses the generation-based engine described here.
 
-## What
-
-SeerDB provides a generic durable kernel for applications and database
-products that need ordered byte keys and values. It can be embedded by a Rust
-consumer, but its long-term role in OmenDB is the transactional storage
-foundation beneath a database server:
+## Current implementation
 
 - **Durable generations**: pages, checkpoints, commit metadata, manifests, and
   WAL cleanup publish in a checked order. Two independently valid manifest slots
@@ -85,12 +82,10 @@ open as a complete integrity audit.
 
 ## Architecture and implementation state
 
-SeerDB currently exposes the generation-based ordered-KV development API above.
-The future general-purpose transaction/storage runtime is experimental and is
-not a qualified multi-writer or restart-safe production engine. It should be
-usable independently of OmenDB without forcing typed rows or specialized
-vector/columnar extents through opaque byte-KV storage. OmenDB is the primary
-integration/performance consumer, not a required dependency of standalone KV.
+The experimental `vnext` runtime does not serve SQL. Its tests do not
+qualify the server, and passing server tests do not qualify a replacement.
+Specialized indexes may use different layouts, but must share the database’s
+transaction and recovery decisions.
 
 Read the [kernel boundaries](docs/architecture.md),
 [qualification procedures](docs/qualification.md) and OmenDB

@@ -70,8 +70,8 @@ or terminal fencing. Cooperative cancellation alone cannot release an active
 worker's reservations.
 
 Immutable analytical/vector extents may use different physical layouts where useful.
-Separately ingested products keep independent authorities; shared algorithms do not
-make their writes part of an OmenDB transaction.
+Their SQL-visible contents must obey the same snapshot and commit rules as rows.
+Sharing a storage library alone does not establish that guarantee.
 
 ## Storage authority and deployment profiles
 

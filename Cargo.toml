@@ -32,7 +32,6 @@ async-trait = ["dep:async-trait"]
 async-trait = { version = "0.1.92", optional = true }
 bytes = "1"
 futures = { version = "0.3", optional = true }
-crc32c = "0.6.8"
 getrandom = "0.3"
 pgwire = { version = "0.40.7", optional = true }
 postgres-types = { version = "0.2", optional = true }

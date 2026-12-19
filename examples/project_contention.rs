@@ -421,7 +421,7 @@ fn parse_arguments() -> Result<WorkloadConfig> {
             "--seed" => workload.seed = value()?.parse().context("invalid --seed")?,
             "--help" => {
                 println!(
-                    "usage: project_contention [--backend temporary|seer] [--readers N] [--writers N] [--operations N] [--batch-size N] [--keys N] [--hot-keys N] [--seed N]"
+                    "usage: project_contention [--readers N] [--writers N] [--operations N] [--batch-size N] [--keys N] [--hot-keys N] [--seed N]"
                 );
                 std::process::exit(0);
             }

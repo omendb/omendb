@@ -2,16 +2,16 @@
 set -Eeuo pipefail
 
 # Run the local SeerDB-side DBNext R0 integrity/conformance gate and retain
-# both component reports plus one aggregate manifest. The shared trace and
-# fault schedule remain owned by the DBNext worktree.
+# both component reports plus one aggregate manifest. Supply the trace and fault schedule explicitly.
 
 usage() {
-    echo "usage: $0 [TRACE] [FAILURE_SCHEDULE] [OUTPUT_DIR]" >&2
+    echo "usage: $0 TRACE FAILURE_SCHEDULE [OUTPUT_DIR]" >&2
 }
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-trace=${1:-"$repo_root/../monorepo-dbnext/experiments/dbnext/ai/workloads/r0-integrity-recovery/trace.jsonl"}
-schedule=${2:-"$repo_root/../monorepo-dbnext/experiments/dbnext/ai/workloads/r0-integrity-recovery/failure-schedule.jsonl"}
+if (( $# < 2 || $# > 3 )); then usage; exit 2; fi
+trace=$1
+schedule=$2
 output_dir=${3:-"${TMPDIR:-/tmp}/seerdb-dbnext-gate-$$"}
 
 if [[ ! -f "$trace" || ! -f "$schedule" ]]; then
@@ -78,7 +78,7 @@ gate = {
     },
     "accepted": replay_passed and faults_passed,
     "unsupported": [
-        "typed DBNext R1/R2 semantics are exercised by the sibling DBNext worktree",
+        "typed relational semantics are outside this storage-only gate",
         "Linux block-layer power-loss and external filesystem races require the privileged SeerDB runner",
     ],
 }

@@ -19,8 +19,8 @@ inspect source for current behavior. Kernel work follows
   contiguous committed prefix. Restart authority is a complete checkpoint plus
   required committed log/history, not a spill or maximum page LSN.
 - SERIALIZABLE is the reference correctness protocol, not a selected SQL default.
-  Exact queries cannot silently use stale projections. Shared algorithms do not
-  give standalone Vector/OLAP products SQL atomicity.
+  Exact queries cannot silently use stale projections. Analytical, vector and
+  text access paths must not introduce a second commit authority.
 - The workspace tracks Rust `stable` through `rust-toolchain.toml`. Use
   `fearless_simd` for explicit SIMD, not nightly `std::simd`.
 

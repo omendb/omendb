@@ -1,7 +1,7 @@
 //! Execute the shared DBNext R0 failure schedule against SeerDB.
 //!
-//! The schedule remains owned by the sibling DBNext worktree and is read at
-//! runtime. SeerDB reports the native seam used for each case so an analogue
+//! Supply a JSONL schedule at runtime. SeerDB reports the native seam for
+//! each case so an analogue
 //! is not mistaken for a byte-for-byte fault-point identity.
 
 #![allow(clippy::disallowed_methods)]
@@ -23,8 +23,6 @@ mod runner {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use tempfile::tempdir;
-
-    const DEFAULT_SCHEDULE: &str = "../monorepo-dbnext/experiments/dbnext/ai/workloads/r0-integrity-recovery/failure-schedule.jsonl";
 
     type AnyResult<T> = Result<T, Box<dyn StdError>>;
 
@@ -309,7 +307,7 @@ mod runner {
             Some(argument) if !argument.to_string_lossy().starts_with("--") => {
                 PathBuf::from(arguments.remove(0))
             }
-            _ => PathBuf::from(DEFAULT_SCHEDULE),
+            _ => return Err(invalid("expected a failure schedule path before options")),
         };
         let mut arguments = arguments.into_iter();
         let mut output = None;

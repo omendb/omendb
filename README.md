@@ -1,20 +1,17 @@
 # OmenDB
 
-Native, server-first relational database in Rust, built on a shared
-[SeerDB](crates/seerdb) transaction/storage kernel. The goal is a general-purpose
-alternative to PostgreSQL/MySQL rather than a PostgreSQL implementation. The
-current developer preview exposes a bounded PostgreSQL-wire adapter and Rust
-API; these do not define the native engine's long-term SQL or storage semantics.
-Specialized search/analytics and Neki-class horizontal scale are later goals.
-See the [OmenDB architecture](docs/architecture.md) and
-[SeerDB kernel boundaries](crates/seerdb/docs/architecture.md) for product direction,
-not implementation claims.
+**Work in progress · development paused.** OmenDB is an experimental
+relational database server written in Rust. Run it locally with disposable
+data only. Do not expose it to untrusted clients or rely on it as your
+only copy of important data. APIs and storage formats may change.
 
-**Developer preview.** The server alpha is still in development. SQL coverage,
-APIs, persistence formats, and supported platforms are subject to change.
-Known integrity and resource-boundary gaps make the current preview
-unsuitable for untrusted clients or irreplaceable data. See the
-[known limitations](docs/gap-register.md).
+Today the server supports a subset of SQL, transactions and local persistence
+through a PostgreSQL-wire interface. A Rust API uses the same engine.
+
+The [design goal](docs/architecture.md) is one database for application writes,
+analytics, vector search and full-text search. A change to a row should be
+visible consistently across all four. Integrated search and a columnar
+execution path are **not available** in this preview.
 
 ## Looking for the embedded vector database?
 
@@ -50,15 +47,15 @@ controls divide them. Send DDL as standalone statements outside transaction bloc
 
 ## Use from Rust
 
-OmenDB is not currently published to crates.io. Use a Git dependency or this
-workspace to access the direct API:
+Use this workspace or a Git dependency for the relational API. Start with
+a fresh directory distinct from any running server:
 
 ```rust
 use omendb::{RelationalBackendConfig, RelationalDatabase};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut database =
-        RelationalDatabase::create(RelationalBackendConfig::new("./omendb-data"))?;
+        RelationalDatabase::create(RelationalBackendConfig::new("./omendb-rust-demo"))?;
     database.execute_sql(
         "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
     )?;
@@ -93,16 +90,7 @@ Float equality keys normalize signed zeros and all NaN payloads while stored row
 retain their original bits. Affected legacy histories require explicit conversion;
 see the [format upgrade procedure](docs/runbook.md#equality-key-format-upgrades).
 
-## Storage and tools
-
-OmenDB owns SQL, catalog and relational semantics plus the physical meaning of
-rows and specialized access paths. SeerDB is the shared transaction/storage
-kernel: transaction state, MVCC, durability, recovery, buffer/page management,
-and physical lifetime services. Its ordered-KV surface is one access
-method/facade, not OmenDB's universal storage model. Both are developed in this
-workspace; SeerDB remains Apache-2.0 and may remain independently publishable
-where that packaging boundary is useful. Shared filesystem durability primitives
-live in the Apache-2.0 crate [`durable-fs`](crates/durable-fs).
+## Backup and restore
 
 Logical SQL dump and restore are available through the bundled tool:
 
@@ -123,8 +111,9 @@ design, recovery and available checks.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --all-features --all-targets
-cargo clippy --all-features --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo test --workspace --all-features --all-targets
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
 OmenDB is [AGPL-3.0-only](LICENSE). SeerDB has its own license under

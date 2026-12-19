@@ -24,9 +24,6 @@ All notable changes to OmenDB are documented here. Format follows
   including a randomized insert/update/delete trace.
 - Property tests for row-envelope and row-identity encodings (roundtrip,
   truncation refusal, corruption detection).
-- On-disk format fixtures (`tests/fixtures/format-current/`) that fail CI on
-  unintentional incompatible format changes; regenerate deliberately per
-  format change via `generate_current_format_fixtures`.
 - Operator runbook (`docs/runbook.md`): health checks, verification,
   maintenance, recovery-required reconciliation, platform/filesystem
   assumptions, and current diagnostic/quota semantics.
@@ -66,6 +63,11 @@ All notable changes to OmenDB are documented here. Format follows
 
 ### Removed
 
+- Unused preview Rust APIs for packed pages, fault injection, `Mutation`,
+  `StorageIdentity` and `DbError::InjectedFailure`. The relational server uses
+  SeerDB for persistence. No database files or recovery formats changed.
+
+- Orphaned `format-current` fixtures and benchmark helpers for retired backends.
 - The throwaway `pgwire_serve` demo; use `omendbd` for client smoke tests.
 - The one-off `facade_wave_probe`; use the tier probes for engine, SQL,
   and wire-path comparisons.
