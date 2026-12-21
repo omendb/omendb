@@ -95,7 +95,7 @@ jobs:
       - name: Run live PostgreSQL differential
         env:
           POSTGRES_ORACLE_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres
-        run: cargo test --features pgwire --test project_postgres_oracle -- --ignored --nocapture
+        run: cargo test --features pgwire --test postgres_oracle -- --ignored --nocapture
 
   durable-fs-msrv:
     timeout-minutes: 30

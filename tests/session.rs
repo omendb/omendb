@@ -534,31 +534,31 @@ fn exercise_waitable_admission_and_writer_preference(directory: &Path) {
 }
 
 #[test]
-fn public_session_preserves_lifecycle_and_transaction_ownership_on_each_backend() {
+fn public_session_preserves_lifecycle_and_transaction_ownership() {
     let temporary = tempdir().expect("temporary directory");
     exercise_lifecycle(&temporary.path().join("temporary"));
 }
 
 #[test]
-fn public_session_exposes_single_row_writes_on_each_backend() {
+fn public_session_exposes_single_row_writes() {
     let temporary = tempdir().expect("temporary directory");
     exercise_single_row_writes(&temporary.path().join("temporary"));
 }
 
 #[test]
-fn public_session_rejects_busy_work_and_releases_permits_on_each_backend() {
+fn public_session_rejects_busy_work_and_releases_permits() {
     let temporary = tempdir().expect("temporary directory");
     exercise_admission(&temporary.path().join("temporary"));
 }
 
 #[test]
-fn public_session_overlaps_bounded_reads_and_excludes_writers_on_each_backend() {
+fn public_session_overlaps_bounded_reads_and_excludes_writers() {
     let temporary = tempdir().expect("temporary directory");
     exercise_reader_overlap_and_writer_exclusion(&temporary.path().join("temporary"));
 }
 
 #[test]
-fn public_session_waits_with_writer_preference_on_each_backend() {
+fn public_session_waits_with_writer_preference() {
     let temporary = tempdir().expect("temporary directory");
     exercise_waitable_admission_and_writer_preference(&temporary.path().join("temporary"));
 }

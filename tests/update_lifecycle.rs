@@ -346,7 +346,7 @@ fn exercise_public_r2(directory: &Path) {
 }
 
 #[test]
-fn public_facade_replays_r2_lifecycle() {
+fn replay_update_lifecycle_trace() {
     let temporary = tempdir().expect("temporary R2 directory");
     exercise_public_r2(&temporary.path().join("temporary"));
 }

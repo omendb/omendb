@@ -2,8 +2,8 @@
 
 OmenDB supports PostgreSQL clients for a subset of SQL. It is not a drop-in
 PostgreSQL server. CI compares representative queries with PostgreSQL 18.6
-in `tests/project_postgres_oracle.rs`. See also `tests/project_pgwire_server.rs`
-and `tests/project_transaction_controls.rs`.
+in `tests/postgres_oracle.rs`. See also `tests/pgwire_server.rs`
+and `tests/transaction_controls.rs`.
 
 ## Sessions
 

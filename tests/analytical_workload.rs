@@ -163,7 +163,7 @@ fn install_r4_schema(database: &mut RelationalDatabase) {
 }
 
 #[test]
-fn public_facade_replays_r4_analytical_workload() {
+fn replay_analytical_workload_trace() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("db");
     let config = backend_config(&db_path);

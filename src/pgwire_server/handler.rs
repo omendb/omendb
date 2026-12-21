@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-#[path = "handler_tests.rs"]
 mod tests;
 
 use crate::sql::TransactionControl;

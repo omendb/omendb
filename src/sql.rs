@@ -17,12 +17,18 @@ use crate::{
     TableDefinition, Value,
 };
 
-#[path = "sql_query.rs"]
+mod arithmetic;
+pub(crate) mod binding;
+mod control;
+mod explain;
 mod query;
-#[path = "sql_schema.rs"]
 mod schema;
-#[path = "sql_values.rs"]
 mod values;
+pub(crate) mod window;
+mod write;
+
+#[cfg(feature = "pgwire")]
+pub(crate) use control::{TransactionControl, statement_sources};
 
 pub(crate) mod typed_input {
     //! Shared input grammars and coercion rules for SQL literals and wire
@@ -35,20 +41,6 @@ pub(crate) mod typed_input {
         parse_float_parameter as float, parse_timestamp_parameter as timestamp,
     };
 }
-#[path = "sql_write.rs"]
-mod write;
-
-mod arithmetic;
-pub(crate) mod binding;
-mod control;
-#[path = "sql/explain.rs"]
-mod explain;
-
-#[cfg(feature = "pgwire")]
-pub(crate) use control::{TransactionControl, statement_sources};
-
-#[path = "sql/window.rs"]
-pub(crate) mod window;
 
 mod result {
     use crate::{CommitId, Value};

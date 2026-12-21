@@ -149,7 +149,7 @@ fn exercise_session_sql(directory: &Path) -> Vec<Vec<Value>> {
 }
 
 #[test]
-fn public_session_sql_matches_across_backends_and_reopens() {
+fn session_sql_survives_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise_session_sql(&temporary.path().join("temporary"));
 }

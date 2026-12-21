@@ -312,7 +312,7 @@ fn exercise(directory: &Path) -> SchemaObservation {
 }
 
 #[test]
-fn public_session_schema_publication_matches_across_backends_and_reopens() {
+fn session_schema_publication_survives_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise(&temporary.path().join("temporary"));
 }

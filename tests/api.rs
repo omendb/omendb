@@ -258,7 +258,7 @@ fn parameterized_batch_rejects_mismatched_shapes_before_any_effect() {
 }
 
 #[test]
-fn project_facing_api_supports_an_ordinary_transactional_lifecycle() {
+fn api_supports_an_ordinary_transactional_lifecycle() {
     let temporary = tempdir().expect("temporary directory");
     exercise_project_api(&temporary.path().join("temporary"));
 }

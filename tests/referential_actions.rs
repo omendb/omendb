@@ -1,6 +1,6 @@
 //! Direct-adapter referential actions, bounded cascade staging and FK
 //! certification. Statement timing has separate coverage in
-//! project_constraint_timing.rs; these tests do not qualify vNext.
+//! constraint_timing.rs; these tests do not qualify vNext.
 
 use omendb::{
     ColumnDefinition, ColumnId, ColumnType, ConstraintId, ForeignKeyDefinition, IndexDefinition,
@@ -194,7 +194,7 @@ fn dropping_the_last_fk_supporting_index_is_refused_atomically() {
 }
 
 #[test]
-fn restrict_still_rejects_parent_delete_on_both_backends() {
+fn restrict_still_rejects_parent_delete() {
     let (_dir, mut database) = setup();
     seed(&mut database);
     database
@@ -218,7 +218,7 @@ fn restrict_still_rejects_parent_delete_on_both_backends() {
 }
 
 #[test]
-fn cascade_deletes_children_and_descendants_on_both_backends() {
+fn cascade_deletes_children_and_descendants() {
     let (_dir, mut database) = setup();
     seed(&mut database);
     database
@@ -246,7 +246,7 @@ fn cascade_deletes_children_and_descendants_on_both_backends() {
 }
 
 #[test]
-fn set_null_preserves_child_and_clears_reference_on_both_backends() {
+fn set_null_preserves_child_and_clears_reference() {
     let (_dir, mut database) = setup();
     seed(&mut database);
     // Grandchildren's link column is nullable; children's is not.

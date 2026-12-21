@@ -175,7 +175,7 @@ fn exercise(directory: &Path) {
 }
 
 #[test]
-fn nullable_column_evolution_preserves_history_and_reopen_on_each_backend() {
+fn nullable_column_evolution_preserves_history_and_reopen() {
     let root = tempdir().expect("root");
     exercise(&root.path().join("temporary"));
 }

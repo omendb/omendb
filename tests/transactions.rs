@@ -361,7 +361,7 @@ fn observed_cancellation_cannot_be_caught_to_reuse_the_transaction() {
 }
 
 #[test]
-fn project_facing_transactions_match_the_fixed_snapshot_profile() {
+fn transactions_match_the_fixed_snapshot_profile() {
     let temporary = tempdir().expect("temporary directory");
     exercise_transaction_contract(&temporary.path().join("temporary"));
 }

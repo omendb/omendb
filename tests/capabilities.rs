@@ -58,7 +58,7 @@ fn exercise(directory: &Path) {
 }
 
 #[test]
-fn project_capabilities_and_common_session_config_are_backend_neutral() {
+fn direct_and_session_capabilities_survive_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise(&temporary.path().join("temporary"));
 }

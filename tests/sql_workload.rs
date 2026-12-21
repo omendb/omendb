@@ -295,7 +295,7 @@ fn exercise_workload(directory: &Path) {
 }
 
 #[test]
-fn named_sql_ordinary_workload_matches_across_backends_and_reopens() {
+fn named_sql_workload_survives_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise_workload(&temporary.path().join("temporary"));
 }

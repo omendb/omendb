@@ -260,7 +260,7 @@ fn exercise_r3_operational_lifecycle(directory: &Path) {
 }
 
 #[test]
-fn public_facade_replays_r3_operational_lifecycle() {
+fn replay_operational_lifecycle() {
     let temporary = tempdir().expect("temporary directory");
     exercise_r3_operational_lifecycle(&temporary.path().join("temporary"));
 }

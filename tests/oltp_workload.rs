@@ -328,7 +328,7 @@ fn exercise_public_r1(directory: &Path) {
 }
 
 #[test]
-fn public_facade_replays_canonical_r1_across_selected_backends() {
+fn replay_ordinary_oltp_trace() {
     let temporary = tempdir().expect("temporary directory");
     exercise_public_r1(&temporary.path().join("temporary"));
 }

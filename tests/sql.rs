@@ -1141,7 +1141,7 @@ fn explain_names_the_access_path_execution_takes() {
 }
 
 #[test]
-fn embedded_sql_matches_across_backends_and_reopens() {
+fn embedded_sql_survives_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise_sql(&temporary.path().join("temporary"));
 }
@@ -1217,7 +1217,7 @@ fn exercise_sql_schema_constraints(directory: &Path) {
 }
 
 #[test]
-fn embedded_sql_schema_constraints_are_atomic_and_backend_neutral() {
+fn embedded_sql_schema_constraints_are_atomic() {
     let temporary = tempdir().expect("temporary directory");
     exercise_sql_schema_constraints(&temporary.path().join("temporary"));
 }
@@ -1418,7 +1418,7 @@ fn exercise_sql_oracle(directory: &Path) {
 }
 
 #[test]
-fn embedded_sql_result_constraint_and_error_oracle_matches_across_backends() {
+fn embedded_sql_results_constraints_and_errors() {
     let temporary = tempdir().expect("temporary directory");
     exercise_sql_oracle(&temporary.path().join("temporary"));
 }
@@ -1627,7 +1627,7 @@ fn exercise_sql_composite_primary_key(directory: &Path) -> Vec<Vec<Value>> {
 }
 
 #[test]
-fn embedded_sql_composite_primary_keys_match_across_backends_and_reopen() {
+fn embedded_sql_composite_primary_keys_survive_reopen() {
     let temporary = tempdir().expect("temporary directory");
     exercise_sql_composite_primary_key(&temporary.path().join("temporary"));
 }
