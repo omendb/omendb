@@ -257,10 +257,7 @@ impl OmenDbHandler {
                 // under its own prepare mutex, and schema
                 // changes are fenced by the catalog-marker range every
                 // transaction registers at begin. Holding the exclusive
-                // guard across commit() serializes staging too, collapsing
-                // every wave to a singleton (measured members=1.00 across
-                // 3008 waves) and blocking all readers for the wave
-                // duration; the lane is the only serialization needed.
+                // guard across commit() would serialize staging and block readers.
                 transaction.set_operation_control(control);
                 transaction.commit().map_err(map_db_error)?;
                 Ok(Response::TransactionEnd(Tag::new("COMMIT")))

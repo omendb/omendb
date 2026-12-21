@@ -6,9 +6,8 @@
 //! MVCC, WAL, buffered indexes/pages/extents, checkpoint and recovery.
 //! SQL-specific semantics and codecs must not migrate into the SeerDB crate.
 //!
-//! Work in progress. The server uses generation-based SeerDB and supports a
-//! subset of SQL over PostgreSQL wire. Integrated vector and text search
-//! are design goals, not features of this preview.
+//! The single-node server and Rust API share one relational core. The optional
+//! `pgwire` feature serves its SQL subset over the PostgreSQL wire protocol.
 
 mod arithmetic;
 mod authorization;
@@ -20,7 +19,6 @@ mod row_identity;
 mod runtime;
 // The only storage backend behind RelationalDatabase; relational codecs and
 // catalog meaning remain in OmenDB rather than the reusable SeerDB crate.
-#[allow(dead_code, clippy::type_complexity)]
 mod seer_direct;
 mod session;
 mod sql;

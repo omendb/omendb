@@ -94,13 +94,11 @@ pub struct ServerConfig {
     pub statement_timeout: Option<Duration>,
     /// Optional estimated result-payload byte bound per wire statement.
     pub max_result_bytes: Option<usize>,
-    /// Ack commits after the group-synced WAL append instead of full
-    /// publication; trades recovery replay for commit latency.
+    /// Defer page materialization after a group-synced WAL append.
     pub wal_first_commits: bool,
-    /// Publication-sync durability class. Defaults to the device barrier
-    /// (power-loss safe; ~4.2 ms/sync on macOS F_FULLFSYNC); the kernel
-    /// barrier class (~0.03 ms/sync) survives process and kernel crash
-    /// only. See `crate::SyncClass`.
+    /// Publication durability. The default device barrier requests a device
+    /// flush; the kernel barrier does not guarantee power-loss durability.
+    /// See [`crate::SyncClass`].
     pub sync_class: crate::SyncClass,
     /// Log statements that take longer than this to execute (including
     /// commit publication) to the server log. `None` disables slow

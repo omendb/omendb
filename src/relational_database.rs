@@ -1,8 +1,8 @@
-//! Project-facing typed relational facade over the direct SeerDB store.
+//! Typed relational API over SeerDB.
 //!
 //! One backend, one publication path: every schema change, row write, and
 //! SQL statement publishes through [`DirectSeerStore`] onto SeerDB
-//! transactions with immediate foreign-key enforcement.
+//! transactions.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,8 +25,7 @@ static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum statements accepted in one atomic SQL batch.
 pub const RELATIONAL_SQL_BATCH_LIMIT: usize = 1_024;
 
-/// Cooperative cancellation shared by a project-facing transaction and its
-/// caller.
+/// Cooperative cancellation shared by a transaction and its caller.
 ///
 /// Cancellation is observed when the transaction begins, during bounded
 /// reads and SQL execution loops, while staging, and immediately before
@@ -64,7 +63,7 @@ impl Default for CancellationToken {
     }
 }
 
-/// Cooperative control for one project-facing operation.
+/// Cooperative control for one database operation.
 #[derive(Clone, Debug)]
 pub struct OperationControl {
     cancellation: CancellationToken,
@@ -146,13 +145,8 @@ pub struct RelationalBackendConfig {
     /// page materialization and the authority frame to flush/checkpoint/
     /// close. Trades crash-recovery replay work for commit latency.
     pub wal_first_commits: bool,
-    /// Durability class for every publication sync. The default
-    /// (`DeviceBarrier`) survives power loss on consumer SSDs (macOS
-    /// `F_FULLFSYNC`, ~4.2 ms/sync on the measured host); `KernelBarrier`
-    /// survives process and kernel crash (plain `fsync`, ~0.03 ms/sync)
-    /// at a ~60x commit-latency difference — the class PostgreSQL's
-    /// macOS build installs by default. Choose the barrier that matches
-    /// the storage's actual loss model.
+    /// The default `DeviceBarrier` requests a device flush. `KernelBarrier`
+    /// does not guarantee durability across power loss.
     pub sync_class: SyncClass,
 }
 
@@ -253,11 +247,11 @@ pub enum RelationalCapabilityState {
 pub struct RelationalCapabilityInfo {
     /// The capability being reported.
     pub capability: RelationalCapability,
-    /// Whether the selected backend supports it.
+    /// Whether the database supports it.
     pub state: RelationalCapabilityState,
 }
 
-/// Backend-neutral capability report for the direct SeerDB backend.
+/// Capabilities of the relational store.
 #[derive(Clone, Debug)]
 pub struct RelationalCapabilityReport {
     pub capabilities: Vec<RelationalCapabilityInfo>,
@@ -292,7 +286,7 @@ impl RelationalCapabilityReport {
     }
 }
 
-/// A project-facing relational database over the direct SeerDB store.
+/// A relational database backed by SeerDB.
 pub struct RelationalDatabase {
     store: DirectSeerStore,
     handle_id: u64,
@@ -975,7 +969,7 @@ impl RelationalDatabaseTransaction {
         self.ensure_active()
     }
 
-    /// Execute one bounded embedded SQL statement inside this transaction.
+    /// Execute one bounded SQL statement inside this transaction.
     pub fn execute_sql(
         &mut self,
         store: &RelationalDatabase,
@@ -984,7 +978,7 @@ impl RelationalDatabaseTransaction {
         self.execute_sql_with_params(store, sql, &[])
     }
 
-    /// Execute one bounded embedded SQL statement with positional parameters
+    /// Execute one bounded SQL statement with positional parameters
     /// inside this transaction.
     pub fn execute_sql_with_params(
         &mut self,

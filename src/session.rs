@@ -1,4 +1,4 @@
-//! Synchronous project-facing ownership and admission.
+//! Synchronous database ownership and session admission.
 
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use crate::{
     RelationalSchemaDefinition, Result, Row, RowIdentity, TableDefinition, TableId, Value,
 };
 
-/// Bounds for one project-facing database session.
+/// Bounds for one database session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelationalSessionConfig {
     /// Maximum active operations. Immutable reads may overlap; writes and
@@ -24,10 +24,7 @@ pub struct RelationalSessionConfig {
     pub admission_timeout: Duration,
 }
 
-/// Common project configuration for creating a selected backend session.
-///
-/// Backend-specific physical options remain inside [`RelationalBackendConfig`];
-/// this wrapper only combines that selection with the common session policy.
+/// Storage configuration and admission policy for a database session.
 #[derive(Clone, Debug)]
 pub struct RelationalDatabaseConfig {
     pub backend: RelationalBackendConfig,
@@ -68,7 +65,7 @@ pub struct IndexScanRequest {
     pub index: IndexId,
 }
 
-/// Admission and lifecycle counters for a project-facing session.
+/// Admission and lifecycle counters for a database session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelationalSessionStatus {
     pub active_operations: usize,
@@ -350,11 +347,11 @@ fn session_lock_poisoned(resource: &'static str) -> DbError {
     DbError::InvalidState(format!("database session {resource} lock is poisoned"))
 }
 
-/// A thread-safe owner for project-facing operations on one selected backend.
+/// A thread-safe owner for one relational database.
 ///
 /// Immutable reads may overlap up to the configured bound. Writes, schema
-/// changes, maintenance, and mixed transactions use exclusive admission. A
-/// blocked operations wait for bounded admission. A waiting writer prevents
+/// changes, maintenance, and mixed transactions use exclusive admission.
+/// Blocked operations wait up to the admission limit. A waiting writer prevents
 /// new readers from entering, which keeps the single serialized write lane
 /// from being starved by a steady stream of reads. The session does not spawn
 /// workers or interrupt an already-running backend call.
@@ -364,19 +361,17 @@ pub struct RelationalDatabaseSession {
 }
 
 impl RelationalDatabaseSession {
-    /// Create a project-facing session from common and backend-specific
-    /// configuration.
+    /// Create a database and start a session.
     pub fn create(config: RelationalDatabaseConfig) -> Result<Self> {
         RelationalDatabase::create(config.backend)?.into_session(config.session)
     }
 
-    /// Open a project-facing session from common and backend-specific
-    /// configuration.
+    /// Open an existing database and start a session.
     pub fn open(config: RelationalDatabaseConfig) -> Result<Self> {
         RelationalDatabase::open(config.backend)?.into_session(config.session)
     }
 
-    /// Create a session that owns an already-open project-facing database.
+    /// Create a session that owns an already-open database.
     pub fn new(database: RelationalDatabase, config: RelationalSessionConfig) -> Result<Self> {
         Ok(Self {
             database: RwLock::new(Some(database)),
@@ -467,8 +462,7 @@ impl RelationalDatabaseSession {
         self.read(control, |database| database.index_scan(table, index))
     }
 
-    /// Execute one statement in the bounded embedded SQL tier under
-    /// exclusive session admission.
+    /// Execute one SQL statement under exclusive session admission.
     ///
     /// The SQL adapter currently takes a mutable facade handle even for
     /// queries, so SQL statements use the session's serialized write lane.
@@ -478,8 +472,7 @@ impl RelationalDatabaseSession {
         self.exclusive(control, |database| database.execute_sql(sql))
     }
 
-    /// Execute one parameterized statement in the bounded embedded SQL tier
-    /// under exclusive session admission.
+    /// Execute one parameterized SQL statement under exclusive session admission.
     pub fn execute_sql_with_params(
         &self,
         control: &OperationControl,
@@ -716,7 +709,7 @@ impl RelationalDatabaseSession {
     }
 
     /// Consume the session after all operations have returned and close the
-    /// selected backend. A close error consumes the backend as well.
+    /// database. A close error consumes the database as well.
     pub fn close(self) -> Result<()> {
         self.admission.begin_close()?;
         let database = self

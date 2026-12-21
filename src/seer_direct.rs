@@ -31,7 +31,14 @@ const DIRECT_CATALOG_MARKER: &[u8] = b"\x00omendb/direct/catalog/v1";
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CATALOG_OBJECTS: usize = 1_000_000;
 
-/// The direct SeerDB-backed relational qualification store.
+type TreeEntry = (Vec<u8>, Vec<u8>);
+type CatalogState = (
+    Catalog,
+    BTreeMap<TableId, TreeId>,
+    BTreeMap<IndexId, TreeId>,
+);
+
+/// The relational catalog and its physical storage.
 ///
 /// It owns OmenDB's logical catalog and the mapping from relational objects
 /// to SeerDB trees. SeerDB owns transaction identity, snapshot visibility,
@@ -140,13 +147,6 @@ impl DirectSeerStore {
             .get(&table)
             .copied()
             .ok_or_else(|| DbError::InvalidState(format!("table {} has no SeerDB tree", table.0)))
-    }
-
-    pub(crate) fn index_tree(&self, index: IndexId) -> Result<TreeId> {
-        self.index_trees
-            .get(&index)
-            .copied()
-            .ok_or_else(|| DbError::InvalidState(format!("index {} has no SeerDB tree", index.0)))
     }
 
     /// Create one table and its physical tree in one transaction.
@@ -666,63 +666,10 @@ impl DirectSeerStore {
             .expect("open database reports its CSN")
     }
 
-    /// Look up one row through its encoded composite identity.
-    pub(crate) fn get_by_identity(&self, table: TableId, identity: &[u8]) -> Result<Option<Row>> {
-        self.get(table, identity)
-    }
-
     /// Read all rows reachable through one index in index-key order.
     pub(crate) fn index_scan(&self, table: TableId, index: IndexId) -> Result<Vec<Row>> {
         let mut transaction = self.begin_transaction()?;
         transaction.index_scan(table, index)
-    }
-
-    fn stage_indexes(
-        &self,
-        transaction: &mut Transaction,
-        table: TableId,
-        definition: &TableDefinition,
-        row: &Row,
-        identity: &[u8],
-        insert: bool,
-    ) -> Result<()> {
-        let applicable: Vec<crate::relational::IndexDefinition> =
-            self.catalog.indexes_for(table).cloned().collect();
-        for index in applicable {
-            let Some(values) = row_index_key(definition, &index, row)? else {
-                continue;
-            };
-            let tree = self.index_tree(index.id)?;
-            let key = encode_index_entry(&values, identity)?;
-            if insert && index.unique {
-                let mut existing = None;
-                for (entry, existing_identity) in transaction
-                    .scan(tree, &[], None, usize::MAX)
-                    .map_err(map_seer_error)?
-                {
-                    let (existing_values, existing_identity) =
-                        decode_index_entry(&entry, &existing_identity)?;
-                    if existing_values == values {
-                        existing = Some(existing_identity);
-                        break;
-                    }
-                }
-                if existing.is_some() {
-                    return Err(DbError::UniqueViolation {
-                        index: index.id.0,
-                        key: values,
-                    });
-                }
-            }
-            if insert {
-                transaction
-                    .put(tree, &key, identity)
-                    .map_err(map_seer_error)?;
-            } else {
-                transaction.delete(tree, &key).map_err(map_seer_error)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -801,7 +748,7 @@ impl DirectTransaction {
     /// Referential-integrity validation uses this instead of snapshot-only
     /// `scan` so a concurrent write cannot invalidate the checked state before
     /// publication.
-    fn scan_with_range_dependency(&mut self, tree: TreeId) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn scan_with_range_dependency(&mut self, tree: TreeId) -> Result<Vec<TreeEntry>> {
         collect_cursor_entries(&mut self.transaction, tree)
     }
 
@@ -1269,10 +1216,7 @@ fn validate_child_references(
 
 /// Read every live entry of one tree through a cursor, registering the
 /// full tree range as a transactional read dependency.
-fn collect_cursor_entries(
-    transaction: &mut Transaction,
-    tree: TreeId,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn collect_cursor_entries(transaction: &mut Transaction, tree: TreeId) -> Result<Vec<TreeEntry>> {
     let mut cursor = transaction
         .cursor(tree, &[], None)
         .map_err(map_seer_error)?;
@@ -1384,13 +1328,7 @@ fn encode_catalog_state(
     Ok(bytes)
 }
 
-fn decode_catalog_state(
-    bytes: &[u8],
-) -> Result<(
-    Catalog,
-    BTreeMap<TableId, TreeId>,
-    BTreeMap<IndexId, TreeId>,
-)> {
+fn decode_catalog_state(bytes: &[u8]) -> Result<CatalogState> {
     let legacy = bytes.get(..4) == Some(LEGACY_CATALOG_MAGIC);
     let legacy_arithmetic = legacy || bytes.get(..4) == Some(LEGACY_ARITHMETIC_CATALOG_MAGIC);
     if bytes.len() > MAX_CATALOG_BYTES

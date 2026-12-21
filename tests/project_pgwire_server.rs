@@ -1663,9 +1663,7 @@ async fn wire_concurrent_reads_publish_and_read_without_error() {
 }
 
 /// Timing gate: concurrent readers must overlap rather than serialize.
-/// The wall-clock ratio is load-sensitive, so this runs explicitly (like
-/// `project_group_commit_gate`), not in default CI where parallel suites
-/// invalidate the baseline comparison.
+/// Run explicitly: parallel CI suites distort the wall-clock ratio.
 #[ignore = "timing gate: run explicitly with --ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn wire_concurrent_reads_scale_while_writes_publish() {

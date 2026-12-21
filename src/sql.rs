@@ -1,4 +1,4 @@
-//! The first embedded SQL adoption tier.
+//! SQL binding and execution shared by the Rust API and pgwire.
 //!
 //! This module is an adapter, not a second relational engine. The parser owns
 //! SQL syntax; the catalog, row validation, transaction lifecycle, and
@@ -53,7 +53,7 @@ pub(crate) mod window;
 mod result {
     use crate::{CommitId, Value};
 
-    /// One column in an embedded SQL result.
+    /// One column in a SQL result.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct SqlColumn {
         pub name: String,
@@ -71,7 +71,7 @@ mod result {
         }
     }
 
-    /// A bounded embedded SQL result.
+    /// A bounded SQL result.
     ///
     /// `commit` is the commit observed or published by the direct database
     /// method. It is `None` when a statement is executed inside a caller-owned
@@ -335,7 +335,7 @@ fn execute_in_transaction_statement(
         )),
         other => Err(unsupported(
             statement_kind(other),
-            "not in the embedded SQL tier",
+            "not in the supported SQL subset",
         )),
     }
 }

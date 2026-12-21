@@ -67,9 +67,7 @@ pub(crate) struct SqlExplainResult {
 
 /// Analyze one supported statement's row-access strategy. `EXPLAIN`
 /// accepts SELECT, UPDATE, and DELETE (the three row-reading
-/// statements) and reports INSERT's target and row count; anything
-/// else is refused with the same statement kind the embedded tier
-/// reports.
+/// statements) and reports INSERT's target and row count.
 pub(crate) fn explain_statement(
     database: &crate::RelationalDatabase,
     statement: &Statement,

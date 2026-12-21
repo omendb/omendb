@@ -1,9 +1,7 @@
 //! Certifier correctness bound under wire-level concurrency: concurrent
 //! read-modify-write transactions on hot keys must never lose an update.
 //! Every committed RMW increments its counter exactly once, so after the
-//! run SUM(counters) equals the number of successful RMW commits. The
-//! full measurement harness lives in examples/concurrency_stress.rs;
-//! this test keeps the invariant enforced in CI at smoke scale.
+//! run SUM(counters) equals the number of successful RMW commits.
 
 #![cfg(feature = "pgwire")]
 #![allow(clippy::disallowed_methods)]

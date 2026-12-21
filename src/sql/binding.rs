@@ -315,7 +315,7 @@ impl Binder<'_> {
                 self.ddl(statement)?;
                 return Ok((Vec::new(), StatementEffect::Schema));
             }
-            _ => return Err(unsupported("statement", "not in the embedded SQL tier")),
+            _ => return Err(unsupported("statement", "not in the supported SQL subset")),
         };
         Ok((columns, StatementEffect::Read))
     }

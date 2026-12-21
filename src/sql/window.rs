@@ -1,4 +1,4 @@
-//! Window function evaluation for the embedded SQL tier.
+//! SQL window function evaluation.
 //!
 //! Window functions are a projection over the full filtered row set: each
 //! output value depends on a partition of rows (PARTITION BY), ordered

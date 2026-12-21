@@ -1,4 +1,4 @@
-//! PostgreSQL wire-protocol serving for the bounded embedded SQL tier.
+//! PostgreSQL wire protocol for the shared SQL engine.
 //!
 //! V1 scope: explicit loopback bootstrap or native-principal SCRAM authentication, simple and
 //! extended query protocols with parameterized execution, cooperative query

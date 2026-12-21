@@ -3,7 +3,7 @@ name = "omendb"
 version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
-description = "Server-first relational OLTP database with an embedded Rust API"
+description = "Single-node relational database with a PostgreSQL wire server and shared Rust API"
 license = "AGPL-3.0-only"
 repository = "https://github.com/omendb/omendb"
 readme = "README.md"
@@ -14,8 +14,6 @@ categories = ["database-implementations"]
 resolver = "3"
 members = ["crates/seerdb", "crates/durable-fs"]
 
-# Keep release builds suitable for storage-engine benchmarking and alpha
-# qualification across every workspace member.
 [profile.release]
 opt-level = 3
 lto = true
@@ -25,12 +23,11 @@ debug = true
 [features]
 default = []
 seerdb-fault-injection = ["seerdb/fault-injection"]
-pgwire = ["dep:pgwire", "dep:tokio", "dep:async-trait", "dep:futures", "dep:postgres-types"]
-async-trait = ["dep:async-trait"]
+pgwire = ["dep:pgwire", "dep:tokio", "dep:async-trait", "dep:bytes", "dep:futures", "dep:postgres-types"]
 
 [dependencies]
 async-trait = { version = "0.1.92", optional = true }
-bytes = "1"
+bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 getrandom = "0.3"
 pgwire = { version = "0.40.7", optional = true }
@@ -40,19 +37,6 @@ sha2 = "0.11.0"
 sqlparser = { version = "0.62.0", default-features = false, features = ["recursive-protection", "std", "visitor"] }
 thiserror = "2.0.18"
 tokio = { version = "1.53.1", features = ["net", "rt-multi-thread", "time", "io-util", "sync", "signal"], optional = true }
-libc = "0.2.186"
-
-[[example]]
-name = "concurrency_stress"
-required-features = ["pgwire"]
-
-[[example]]
-name = "sql_tier_probe"
-required-features = ["pgwire"]
-
-[[example]]
-name = "wire_tier_probe"
-required-features = ["pgwire"]
 
 [[bin]]
 name = "omendbd"
@@ -64,8 +48,8 @@ name = "omendb-tool"
 path = "src/bin/omendb-tool.rs"
 
 [dev-dependencies]
-bytes = "1"
 anyhow = "1.0.103"
+libc = "0.2.186"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tempfile = "3.27.0"
