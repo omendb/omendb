@@ -227,7 +227,7 @@ impl postgres_types::ToSql for PgUuid {
 
 // ---------------------------------------------------------------------------
 // Wire-format helpers for the typed scalars. Formats were pinned against a
-// live PostgreSQL 18 via COPY BINARY probes (see docs/pgwire-compatibility).
+// live PostgreSQL 18 via COPY BINARY probes.
 // ---------------------------------------------------------------------------
 
 /// Base-10000 groups with their PostgreSQL weight: value =

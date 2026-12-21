@@ -3,7 +3,7 @@
 ## Navigation
 
 [Architecture](docs/architecture.md) describes product boundaries;
-[known gaps](docs/gap-register.md) describe serving-path limitations.
+[compatibility and limits](docs/pgwire-compatibility.md) describe the preview.
 Implementation plans, detailed target contracts and research live in project
 knowledge, not the public docs. Consult them when planning or changing a contract;
 inspect source for current behavior. Kernel work follows
@@ -18,7 +18,7 @@ inspect source for current behavior. Kernel work follows
   Durable decision is not ACK: complete effects must be readable through the
   contiguous committed prefix. Restart authority is a complete checkpoint plus
   required committed log/history, not a spill or maximum page LSN.
-- SERIALIZABLE is the reference correctness protocol, not a selected SQL default.
+- Test advertised isolation through the serving path, not a kernel substitute.
   Exact queries cannot silently use stale projections. Analytical, vector and
   text access paths must not introduce a second commit authority.
 - The workspace tracks Rust `stable` through `rust-toolchain.toml`. Use

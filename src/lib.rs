@@ -16,7 +16,6 @@ mod morsel;
 mod relational;
 mod relational_database;
 mod row_identity;
-mod runtime;
 // The only storage backend behind RelationalDatabase; relational codecs and
 // catalog meaning remain in OmenDB rather than the reusable SeerDB crate.
 mod seer_direct;
@@ -44,10 +43,6 @@ pub use relational_database::{
     RelationalCapabilityState, RelationalDatabase, RelationalDatabaseTransaction, SchemaMutation,
 };
 pub use row_identity::RowIdentity;
-pub use runtime::{
-    Dispatch, GovernorConfig, GovernorError, GovernorStats, OverloadPolicy, Reactor, ReactorConfig,
-    ReactorError, ResourceGovernor, WorkClass, WorkId, WorkItem, WorkerId,
-};
 pub use seerdb::DBMetrics;
 pub use seerdb::PublicationTimingMetrics;
 pub use seerdb::db::SyncClass;

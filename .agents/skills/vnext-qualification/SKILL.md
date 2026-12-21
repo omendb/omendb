@@ -7,7 +7,7 @@ description: Use when changing or reviewing vNext decisions/certification, commi
 
 Run from the repository root. This procedure does not grant implementation or publication authority.
 
-1. Inspect the current branch, working tree and source. Consult the SeerDB implementation plan and affected transaction/storage contract in project knowledge. [Kernel boundaries](../../../crates/seerdb/docs/architecture.md) and [qualification harnesses](../../../crates/seerdb/docs/qualification.md) remain in the repository. Distinguish implemented behavior from intent; do not inherit a handoff's green status or closed finding without checking.
+1. Inspect the current branch, working tree and source. Check the relevant transaction and storage contracts before changing them. [Kernel boundaries](../../../crates/seerdb/docs/architecture.md) and [qualification harnesses](../../../crates/seerdb/docs/qualification.md) remain in the repository. Distinguish implemented behavior from intent; do not inherit a handoff's green status or closed finding without checking.
 2. Identify which boundary changes: pre-decision refusal, WAL/undo durability, guarded page installation, ready publication, contiguous visibility, checkpoint authority or reclamation. State the failure outcome and ownership at that boundary before changing it.
 3. Exercise the changed boundary through the real coordinator/runtime. Choose the schedule for its risk:
    - **Certification:** pause an earlier accepted decision before install; later point/absence/range/catalog/constraint observations must certify against its effects, not only visible pages. Pressure cannot discard evidence and permit success.

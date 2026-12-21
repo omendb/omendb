@@ -202,8 +202,7 @@ fn test_split_balances_entry_mass_with_heterogeneous_sizes() {
     ));
 
     let (_median, mut right) = node.split().unwrap();
-    // Both halves must accept one more large entry: exactly the alpha_oltp
-    // batch-32 failure shape (change-record leaves beside small records).
+    // Both halves must still fit a large change record alongside small records.
     let probe = b"zzz_large_probe";
     let more = vec![b'M'; 700];
     node.insert(probe, &more)
