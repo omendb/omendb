@@ -1,13 +1,8 @@
-//! Run a deterministic, portable SeerDB qualification workload.
-//!
-//! This is an evidence harness rather than a performance claim. It exercises
-//! the durable byte API, retained-root reads, bounded maintenance, close and
-//! reopen, offline checking, and verification while recording latency
-//! quantiles and physical counters in a machine-readable result.
+//! Check the durable byte API against a reference model and emit a replayable trace.
 
 #![allow(clippy::disallowed_methods)]
 
-use seerdb::{BatchMutation, DB, Options, PublicationMetrics, StorageMetrics};
+use seerdb::{BatchMutation, DB, Options};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::env;
@@ -15,75 +10,10 @@ use std::error::Error as StdError;
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::PathBuf;
-use std::time::Instant;
 use tempfile::tempdir;
 
 type AnyResult<T> = Result<T, Box<dyn StdError>>;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-#[derive(Debug, Default)]
-struct CounterTotals {
-    page_bytes_written: u64,
-    physical_page_writes: u64,
-    syncs: u64,
-}
-
-#[derive(Debug, Default)]
-struct PublicationTotals {
-    wal_bytes_written: u64,
-    metadata_bytes_written: u64,
-    blob_bytes_written: u64,
-    history_bytes_written: u64,
-    manifest_bytes_written: u64,
-}
-
-impl PublicationTotals {
-    fn add_delta(&mut self, before: PublicationMetrics, after: PublicationMetrics) {
-        self.wal_bytes_written = self.wal_bytes_written.saturating_add(
-            after
-                .wal_bytes_written
-                .saturating_sub(before.wal_bytes_written),
-        );
-        self.metadata_bytes_written = self.metadata_bytes_written.saturating_add(
-            after
-                .metadata_bytes_written
-                .saturating_sub(before.metadata_bytes_written),
-        );
-        self.blob_bytes_written = self.blob_bytes_written.saturating_add(
-            after
-                .blob_bytes_written
-                .saturating_sub(before.blob_bytes_written),
-        );
-        self.history_bytes_written = self.history_bytes_written.saturating_add(
-            after
-                .history_bytes_written
-                .saturating_sub(before.history_bytes_written),
-        );
-        self.manifest_bytes_written = self.manifest_bytes_written.saturating_add(
-            after
-                .manifest_bytes_written
-                .saturating_sub(before.manifest_bytes_written),
-        );
-    }
-}
-
-impl CounterTotals {
-    fn add_delta(&mut self, before: StorageMetrics, after: StorageMetrics) {
-        self.page_bytes_written = self.page_bytes_written.saturating_add(
-            after
-                .page_bytes_written
-                .saturating_sub(before.page_bytes_written),
-        );
-        self.physical_page_writes = self.physical_page_writes.saturating_add(
-            after
-                .physical_page_writes
-                .saturating_sub(before.physical_page_writes),
-        );
-        self.syncs = self
-            .syncs
-            .saturating_add(after.syncs.saturating_sub(before.syncs));
-    }
-}
 
 const DEFAULT_KEYS: usize = 128;
 const DEFAULT_OPERATIONS: usize = 512;
@@ -216,22 +146,6 @@ fn digest(model: &Model) -> String {
     format!("{hash:016x}")
 }
 
-fn quantiles(samples: &[u128]) -> Value {
-    if samples.is_empty() {
-        return json!({"count": 0});
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let percentile = |percent: usize| sorted[(sorted.len() - 1) * percent / 100];
-    json!({
-        "count": sorted.len(),
-        "p50_ns": percentile(50),
-        "p95_ns": percentile(95),
-        "p99_ns": percentile(99),
-        "max_ns": sorted[sorted.len() - 1],
-    })
-}
-
 fn model_range(model: &Model, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     model
         .range(start.to_vec()..end.to_vec())
@@ -246,13 +160,6 @@ fn check_range(db: &DB, model: &Model, start: &[u8], end: &[u8]) -> AnyResult<()
         return Err(invalid("qualification range diverged from reference model"));
     }
     Ok(())
-}
-
-fn logical_bytes(model: &Model) -> u64 {
-    model
-        .iter()
-        .map(|(key, value)| (key.len() + value.len()) as u64)
-        .sum()
 }
 
 fn main() -> AnyResult<()> {
@@ -315,20 +222,8 @@ fn main() -> AnyResult<()> {
     );
     let mut state = args.seed;
     let mut revisions = vec![0usize; args.keys + args.operations];
-    let mut commit_latency = Vec::new();
-    let mut get_latency = Vec::new();
-    let mut range_latency = Vec::new();
-    let mut maintenance_latency = Vec::new();
-    let mut logical_write_bytes = 0u64;
     let mut maintenance_runs = 0u64;
     let mut reopen_runs = 0u64;
-    let initial_metrics = db.metrics()?;
-    let mut handle_metrics = initial_metrics.storage;
-    let mut handle_publication = initial_metrics.publication;
-    let mut commit_counters = CounterTotals::default();
-    let mut maintenance_counters = CounterTotals::default();
-    let mut commit_publication = PublicationTotals::default();
-    let mut maintenance_publication = PublicationTotals::default();
 
     for operation in 0..args.operations {
         let random = next_random(&mut state);
@@ -345,9 +240,7 @@ fn main() -> AnyResult<()> {
                         "expected_value_hex": model.get(&key).map(|value| hex_encode(value)),
                     }),
                 );
-                let started = Instant::now();
                 let actual = db.get(&key)?;
-                get_latency.push(started.elapsed().as_nanos());
                 if actual != model.get(&key).cloned() {
                     return Err(invalid("qualification point read diverged from model"));
                 }
@@ -368,15 +261,11 @@ fn main() -> AnyResult<()> {
                         }],
                     }),
                 );
-                let started = Instant::now();
                 db.commit_batch(&[BatchMutation::Put {
                     key: key.clone(),
                     value: value.clone(),
                 }])
                 .map_err(|error| invalid(format!("operation {operation} put: {error}")))?;
-                commit_latency.push(started.elapsed().as_nanos());
-                logical_write_bytes =
-                    logical_write_bytes.saturating_add((key.len() + value.len()) as u64);
                 model.insert(key, value);
             }
             70..=84 => {
@@ -392,11 +281,8 @@ fn main() -> AnyResult<()> {
                         }],
                     }),
                 );
-                let started = Instant::now();
                 db.commit_batch(&[BatchMutation::Delete { key: key.clone() }])
                     .map_err(|error| invalid(format!("operation {operation} delete: {error}")))?;
-                commit_latency.push(started.elapsed().as_nanos());
-                logical_write_bytes = logical_write_bytes.saturating_add(key.len() as u64);
                 model.remove(&key);
             }
             _ => {
@@ -415,9 +301,7 @@ fn main() -> AnyResult<()> {
                         "expected": trace_pairs(&expected),
                     }),
                 );
-                let started = Instant::now();
                 check_range(&db, &model, &start, &end)?;
-                range_latency.push(started.elapsed().as_nanos());
             }
         }
 
@@ -449,20 +333,9 @@ fn main() -> AnyResult<()> {
                 "maintenance",
                 json!({"action": "compact", "limit": 2}),
             );
-            let before_maintenance = db.metrics()?;
-            commit_counters.add_delta(handle_metrics, before_maintenance.storage);
-            commit_publication.add_delta(handle_publication, before_maintenance.publication);
-            let started = Instant::now();
             db.compact_with_limit(2)?;
             db.verify()?;
-            maintenance_latency.push(started.elapsed().as_nanos());
             maintenance_runs = maintenance_runs.saturating_add(1);
-            let after_maintenance = db.metrics()?;
-            maintenance_counters.add_delta(before_maintenance.storage, after_maintenance.storage);
-            maintenance_publication.add_delta(
-                before_maintenance.publication,
-                after_maintenance.publication,
-            );
             trace_event(
                 &mut trace_events,
                 &mut next_trace_seq,
@@ -477,8 +350,6 @@ fn main() -> AnyResult<()> {
                 json!({"boundary": "maintenance"}),
             );
             db = DB::open(&path, Options::default())?;
-            handle_metrics = StorageMetrics::default();
-            handle_publication = PublicationMetrics::default();
             db.verify()?;
             check_range(&db, &model, &[], &[u8::MAX; 64])?;
             reopen_runs = reopen_runs.saturating_add(1);
@@ -498,42 +369,17 @@ fn main() -> AnyResult<()> {
     retained.verify()?;
     retained.release()?;
 
-    let before_maintenance = db.metrics()?;
-    commit_counters.add_delta(handle_metrics, before_maintenance.storage);
-    commit_publication.add_delta(handle_publication, before_maintenance.publication);
     trace_event(
         &mut trace_events,
         &mut next_trace_seq,
         "maintenance",
         json!({"action": "vacuum_prune"}),
     );
-    let started = Instant::now();
     let vacuum = db.vacuum()?;
     db.prune_history()?;
-    maintenance_latency.push(started.elapsed().as_nanos());
     maintenance_runs = maintenance_runs.saturating_add(1);
     db.verify()?;
     check_range(&db, &model, &[], &[u8::MAX; 64])?;
-    let after_maintenance = db.metrics()?;
-    maintenance_counters.add_delta(before_maintenance.storage, after_maintenance.storage);
-    maintenance_publication.add_delta(
-        before_maintenance.publication,
-        after_maintenance.publication,
-    );
-    let total_page_bytes_written = commit_counters
-        .page_bytes_written
-        .saturating_add(maintenance_counters.page_bytes_written);
-    let total_physical_page_writes = commit_counters
-        .physical_page_writes
-        .saturating_add(maintenance_counters.physical_page_writes);
-    let total_syncs = commit_counters
-        .syncs
-        .saturating_add(maintenance_counters.syncs);
-    let final_space_bytes = after_maintenance
-        .data_bytes
-        .saturating_add(after_maintenance.blob_bytes)
-        .saturating_add(after_maintenance.wal_bytes);
-    let logical_bytes = logical_bytes(&model);
 
     trace_event(
         &mut trace_events,
@@ -583,7 +429,7 @@ fn main() -> AnyResult<()> {
     }
 
     let report = json!({
-        "schema": "seerdb-qualification-v1",
+        "schema": "seerdb-qualification-v2",
         "config": {
             "keys": args.keys,
             "operations": args.operations,
@@ -605,51 +451,9 @@ fn main() -> AnyResult<()> {
             "generation_id": status.generation_id.get(),
             "vacuum_live_entries": vacuum.live_entries,
         },
-        "latency": {
-            "commit": quantiles(&commit_latency),
-            "get": quantiles(&get_latency),
-            "range": quantiles(&range_latency),
-            "maintenance": quantiles(&maintenance_latency),
-        },
         "work": {
             "maintenance_runs": maintenance_runs,
             "reopen_runs_during_workload": reopen_runs,
-            "logical_write_bytes": logical_write_bytes,
-            "page_bytes_written_after_workload_start": total_page_bytes_written,
-            "page_bytes_written_by_commits": commit_counters.page_bytes_written,
-            "page_bytes_written_by_maintenance": maintenance_counters.page_bytes_written,
-            "page_write_amplification": if logical_write_bytes == 0 {
-                Value::Null
-            } else {
-                json!(total_page_bytes_written as f64 / logical_write_bytes as f64)
-            },
-            "logical_live_bytes": logical_bytes,
-            "final_space_bytes": final_space_bytes,
-            "space_amplification": if logical_bytes == 0 {
-                Value::Null
-            } else {
-                json!(final_space_bytes as f64 / logical_bytes as f64)
-            },
-            "reclaimable_pages": after_maintenance.reclaimable_pages,
-            "physical_page_reads": after_maintenance.storage.physical_page_reads,
-            "physical_page_writes": total_physical_page_writes,
-            "physical_page_writes_by_commits": commit_counters.physical_page_writes,
-            "physical_page_writes_by_maintenance": maintenance_counters.physical_page_writes,
-            "syncs": total_syncs,
-            "syncs_by_commits": commit_counters.syncs,
-            "syncs_by_maintenance": maintenance_counters.syncs,
-            "publication": {
-                "wal_bytes_written_by_commits": commit_publication.wal_bytes_written,
-                "wal_bytes_written_by_maintenance": maintenance_publication.wal_bytes_written,
-                "metadata_bytes_written_by_commits": commit_publication.metadata_bytes_written,
-                "metadata_bytes_written_by_maintenance": maintenance_publication.metadata_bytes_written,
-                "blob_bytes_written_by_commits": commit_publication.blob_bytes_written,
-                "blob_bytes_written_by_maintenance": maintenance_publication.blob_bytes_written,
-                "history_bytes_written_by_commits": commit_publication.history_bytes_written,
-                "history_bytes_written_by_maintenance": maintenance_publication.history_bytes_written,
-                "manifest_bytes_written_by_commits": commit_publication.manifest_bytes_written,
-                "manifest_bytes_written_by_maintenance": maintenance_publication.manifest_bytes_written,
-            },
         },
     });
     let serialized = serde_json::to_string_pretty(&report)?;

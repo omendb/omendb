@@ -20,26 +20,11 @@ libc = "0.2"
 fs4 = { version = "1.1.0", default-features = false }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.6"
 tempfile = "3.14"
 serde_json = "1.0.150"
 
-[[bench]]
-name = "seerdb"
-harness = false
-
-[[bench]]
-name = "ycsb"
-harness = false
-
 [features]
 default = []
-# ZNS SSD support (Linux only)
-zns = []
-# FDP placement hints (Linux only)
-fdp = []
-# io_uring async I/O (Linux only)
-io-uring = []
 # Deterministic device failures for recovery and publication tests.
 fault-injection = []

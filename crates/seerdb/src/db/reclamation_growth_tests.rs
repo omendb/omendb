@@ -54,7 +54,7 @@ fn data_file_size_plateaus_under_churn() {
 
 #[test]
 fn data_file_size_plateaus_under_scattered_put_delete_soak() {
-    // Mirrors examples/retention_soak.rs: golden-ratio scatter over a
+    // Golden-ratio scatter over a
     // 4096-key space, even rounds put / odd rounds delete, maintenance
     // every 10 rounds.
     let dir = tempdir().unwrap();

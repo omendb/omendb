@@ -51,7 +51,7 @@ trap cleanup EXIT
 injector="$build_root/libseerdb_syscall_fault.so"
 cc -shared -fPIC -O2 -Wall -Wextra \
     -o "$injector" "$repo_root/tools/seerdb_syscall_fault.c" -ldl
-cargo build --release --example seerdb_power_loss --manifest-path "$repo_root/Cargo.toml" >&2
+cargo build --release --target-dir "$repo_root/target" --example seerdb_power_loss --manifest-path "$repo_root/Cargo.toml" >&2
 verify_binary="$repo_root/target/release/examples/seerdb_power_loss"
 
 : >"$output_dir/cases.tsv"

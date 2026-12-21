@@ -139,7 +139,7 @@ truncate -s "${SEERDB_POWERLOSS_IMAGE_SIZE:-512M}" "$data_image"
 truncate -s "${SEERDB_POWERLOSS_LOG_SIZE:-1G}" "$log_image"
 
 verify_binary=$repo_root/target/release/examples/seerdb_power_loss
-cargo build --release --example seerdb_power_loss --manifest-path "$repo_root/Cargo.toml"
+cargo build --release --target-dir "$repo_root/target" --example seerdb_power_loss --manifest-path "$repo_root/Cargo.toml"
 
 data_loop=$(losetup --find --show "$data_image")
 mkfs."$filesystem" -F "$data_loop" >/dev/null

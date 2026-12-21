@@ -2,9 +2,8 @@
 //!
 //! This module separates logical record-version visibility from the Page
 //! Mapping Table (PMT), which tracks physical page locations in the
-//! out-of-place B-tree. Current records now have an append-oriented logical
-//! before-image store; transaction-status indirection and retention-aware GC
-//! remain the next integration steps.
+//! out-of-place B-tree. Snapshot reads use transaction status and an
+//! append-oriented store of logical before-images.
 
 mod pmt;
 mod version_store;
