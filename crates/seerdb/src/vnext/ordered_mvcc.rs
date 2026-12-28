@@ -149,37 +149,13 @@ impl<'a> OrderedMvccInstaller<'a> {
                     });
                 }
 
-                let predecessor = PreparedPredecessor::Present(current.clone());
-                let (undo_head, appended_undo) = match current.owner() {
-                    RecordOwner::Transaction(owner) if owner == effect.txn_id() => {
-                        return Err(OrderedMvccInstallError::DifferentEffectBySameTransaction {
-                            txn: owner,
-                        });
-                    }
-                    RecordOwner::Transaction(owner) => {
-                        match self
-                            .statuses
-                            .status(owner)?
-                            .ok_or(OrderedMvccInstallError::UnknownCurrentOwner(owner))?
-                        {
-                            TransactionStatus::Active => {
-                                return Err(OrderedMvccInstallError::ActiveWriterConflict(owner));
-                            }
-                            TransactionStatus::Aborted => (current.undo_head(), None),
-                            TransactionStatus::Committed(csn) => {
-                                self.require_predecessor_order(csn, context)?;
-                                let version = self.undo.append(&current)?;
-                                (Some(version), Some(version))
-                            }
-                        }
-                    }
-                    RecordOwner::Frozen(csn) => {
-                        self.require_predecessor_order(csn, context)?;
-                        let version = self.undo.append(&current)?;
-                        (Some(version), Some(version))
-                    }
-                };
-                (predecessor, undo_head, appended_undo)
+                let (undo_head, appended_undo) =
+                    self.prepare_history(&current, effect.txn_id(), context)?;
+                (
+                    PreparedPredecessor::Present(current),
+                    undo_head,
+                    appended_undo,
+                )
             }
             BTreeLookup::Blob(_) => return Err(OrderedMvccInstallError::UnexpectedBlobCurrent),
             BTreeLookup::Deleted => {
@@ -397,6 +373,52 @@ impl<'a> OrderedMvccInstaller<'a> {
                 txn: effect.txn_id(),
                 actual,
             }),
+        }
+    }
+
+    // Compare the physical head again at install, but check ordering against
+    // the first surviving predecessor. An aborted write is not proof of absence.
+    fn prepare_history(
+        &self,
+        current: &MvccRecord,
+        writer: TxnId,
+        context: InstallContext,
+    ) -> Result<(Option<VersionId>, Option<VersionId>), OrderedMvccInstallError> {
+        let mut history = None;
+        loop {
+            let record = history.as_ref().map_or(current, |(_, record)| record);
+            let csn = match record.owner() {
+                RecordOwner::Frozen(csn) => csn,
+                RecordOwner::Transaction(owner) if owner == writer => {
+                    return Err(OrderedMvccInstallError::DifferentEffectBySameTransaction {
+                        txn: owner,
+                    });
+                }
+                RecordOwner::Transaction(owner) => match self
+                    .statuses
+                    .status(owner)?
+                    .ok_or(OrderedMvccInstallError::UnknownCurrentOwner(owner))?
+                {
+                    TransactionStatus::Active => {
+                        return Err(OrderedMvccInstallError::ActiveWriterConflict(owner));
+                    }
+                    TransactionStatus::Aborted => {
+                        let Some(id) = record.undo_head() else {
+                            return Ok((None, None));
+                        };
+                        // UndoStore validates strictly decreasing predecessor IDs.
+                        history = Some((id, self.undo.get(id)?));
+                        continue;
+                    }
+                    TransactionStatus::Committed(csn) => csn,
+                },
+            };
+            self.require_predecessor_order(csn, context)?;
+            if let Some((id, _)) = history {
+                return Ok((Some(id), None));
+            }
+            let id = self.undo.append(current)?;
+            return Ok((Some(id), Some(id)));
         }
     }
 

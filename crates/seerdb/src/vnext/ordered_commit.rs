@@ -883,6 +883,28 @@ mod tests {
             tree.lookup(&buffer, b"key").expect("lookup"),
             BTreeLookup::Found(newer.to_bytes().expect("encode"))
         );
+        // An aborted overwrite hides the same committed predecessor physically,
+        // but must not allow this stale transaction to overwrite it.
+        let loser = TxnId::new(121);
+        statuses.begin(loser).expect("begin loser");
+        let version = undo.append(&newer).expect("retain predecessor");
+        let head = MvccRecord::installed(loser, 0, Some(version), MvccValue::Tombstone)
+            .to_bytes()
+            .expect("encode aborted delete");
+        tree.upsert(&buffer, b"key", &head).expect("install delete");
+        statuses.abort(loser).expect("abort delete");
+        assert!(matches!(
+            coordinator.commit(&mut transaction, &buffer, &[&tree]),
+            Err(OrderedCommitError::Install(
+                OrderedMvccInstallError::SnapshotConflict { predecessor, snapshot }
+            )) if predecessor.get() == 2 && snapshot.get() == 0
+        ));
+        assert!(log_device.bytes().is_empty());
+        assert!(!coordinator.is_fenced());
+        assert_eq!(
+            tree.lookup(&buffer, b"key").unwrap(),
+            BTreeLookup::Found(head)
+        );
         coordinator
             .abort(&mut transaction)
             .expect("conflict aborts cleanly");

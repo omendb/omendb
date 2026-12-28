@@ -581,6 +581,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_an_equal_commit_hidden_by_aborted_versions() {
+        let buffer = BufferPool::new(8, 512, Arc::new(MemoryPageIo::default())).expect("buffer");
+        let tree = BTreeObject::create(descriptor(1), &buffer).expect("tree");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = StoreDirectory::create(directory.path()).expect("store");
+        let undo = UndoStore::create(&store, SyncClass::KernelBarrier).expect("undo");
+        let statuses = TransactionStatusTable::new();
+        let frontier = VisibilityFrontier::default();
+        let intents = WriteIntentTable::new();
+        let applier = OrderedRecoveryApplier::new(&statuses, &frontier, &intents, &undo);
+
+        let csn = CommitSeq::new(1);
+        let mut head = MvccRecord::new(
+            crate::vnext::RecordOwner::Frozen(csn),
+            None,
+            MvccValue::Tombstone,
+        );
+        for owner in [TxnId::new(2), TxnId::new(3)] {
+            statuses.begin(owner).expect("begin");
+            statuses.abort(owner).expect("abort");
+            let previous = undo.append(&head).expect("before-image");
+            head = MvccRecord::installed(owner, 0, Some(previous), MvccValue::Inline(vec![1]));
+        }
+        let bytes = head.to_bytes().expect("encode");
+        tree.insert(&buffer, b"key", &bytes).expect("seed");
+        let transaction = recovered(5, 1, &[(1, b"key", b"replacement")]);
+        assert!(matches!(
+            applier.apply(&transaction, &buffer, &[&tree]),
+            Err(OrderedRecoveryError::Install(
+                OrderedMvccInstallError::ReplayOrderConflict { predecessor, replay }
+            )) if predecessor == csn && replay == csn
+        ));
+        assert!(applier.is_fenced());
+        assert_eq!(frontier.snapshot(), CommitSeq::new(0));
+        assert_eq!(
+            tree.lookup(&buffer, b"key").unwrap(),
+            BTreeLookup::Found(bytes)
+        );
+    }
+
+    #[test]
     fn partial_multi_object_install_is_hidden_and_fences_recovery() {
         let page_device = Arc::new(MemoryPageIo::default());
         let buffer = BufferPool::new(12, 512, page_device).expect("buffer");
