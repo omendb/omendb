@@ -186,13 +186,13 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         check(&db.snapshot(), b"old");
         // A stalled flush owns installation, not all preparation capacity.
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let batch = db.prepare(&[put(ROWS, b"x", b"later")], &cancel).unwrap();
         assert!(matches!(
             db.submit(batch, Some(&cancel)),
             Err(ResidentError::Busy)
         ));
-        assert_eq!(db.preparing.load(Ordering::Acquire), 1);
+        assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
         resume.send(()).unwrap();
         writer.join().unwrap();
     });
@@ -215,7 +215,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
     let db_ref = &db;
     std::thread::scope(|scope| {
         let pending = scope.spawn(move || {
-            let cancel = AtomicBool::new(false);
+            let cancel = Arc::new(AtomicBool::new(false));
             let mut value = b"new".to_vec();
             let batch = db_ref
                 .prepare(
@@ -239,9 +239,9 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
             db_ref.submit(batch, Some(&cancel)).unwrap()
         });
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(db.writer.try_lock().unwrap().last_owner, 0);
-        assert_eq!(db.statuses.status(TxnId::new(1)).unwrap(), None);
-        assert!(db.objects.iter().all(|slot| slot.get().is_none()));
+        assert_eq!(db.core.writer.try_lock().unwrap().last_owner, 0);
+        assert_eq!(db.core.statuses.status(TxnId::new(1)).unwrap(), None);
+        assert!(db.core.objects.iter().all(|slot| slot.get().is_none()));
         seed(&db);
         let old = db.snapshot();
         assert_eq!(old.cut().get(), 1);
@@ -256,7 +256,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
             vec![(b"old".to_vec(), b"r".to_vec())]
         );
     });
-    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         MvccLookup::Found(b"new".to_vec())
@@ -284,7 +284,7 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
     let writes = [put(ROWS, b"r", b"ok")];
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     let held = db.prepare(&writes, &cancel).unwrap();
     let second = db.prepare(&writes, &cancel).unwrap();
     assert!(matches!(db.commit(&writes), Err(ResidentError::Busy)));
@@ -293,22 +293,22 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
         db.commit(&[put(ROWS, b"r", &[1; 59]), put(ROWS, b"r", b"ok")]),
         Err(ResidentError::Tree(BTreeError::EntryTooLarge))
     ));
-    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
+    assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
     let pending = db.prepare(&writes, &cancel).unwrap();
     let result = std::panic::catch_unwind(move || {
         let _batch = pending;
         panic!("caller exited before installation");
     });
     assert!(result.is_err());
-    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
+    assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
     cancel.store(true, Ordering::Release);
     assert!(matches!(
         db.submit(held, Some(&cancel)),
         Err(ResidentError::Cancelled)
     ));
-    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
-    assert!(db.objects.iter().all(|slot| slot.get().is_none()));
-    assert_eq!(db.writer.try_lock().unwrap().last_owner, 0);
+    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
+    assert!(db.core.objects.iter().all(|slot| slot.get().is_none()));
+    assert_eq!(db.core.writer.try_lock().unwrap().last_owner, 0);
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 1);
 }
 
@@ -321,7 +321,7 @@ fn copied_head_pins_status_but_snapshot_does_not() {
     let copies = old.protect().unwrap();
     let tree = &old.object(ROWS).unwrap().unwrap().tree;
     let head = || {
-        let BTreeLookup::Found(bytes) = tree.lookup(&db.buffer, b"r").unwrap() else {
+        let BTreeLookup::Found(bytes) = tree.lookup(&db.core.buffer, b"r").unwrap() else {
             panic!("missing row")
         };
         MvccRecord::from_bytes(&bytes).unwrap()
@@ -339,7 +339,8 @@ fn copied_head_pins_status_but_snapshot_does_not() {
         assert_eq!(head().owner(), RecordOwner::Frozen(old.cut()));
         assert_eq!(head().install_identity(), copied.install_identity());
         assert_eq!(
-            db.statuses
+            db.core
+                .statuses
                 .visibility(copied.owner(), None, old.cut())
                 .unwrap(),
             RecordVisibility::Visible
@@ -351,7 +352,7 @@ fn copied_head_pins_status_but_snapshot_does_not() {
         drop(copies);
         writer.join().unwrap();
     });
-    assert_eq!(db.statuses.status(owner).unwrap(), None);
+    assert_eq!(db.core.statuses.status(owner).unwrap(), None);
     assert_eq!(
         old.lookup(ROWS, b"r").unwrap(),
         MvccLookup::Found(b"old".to_vec())
@@ -370,9 +371,9 @@ fn one_live_status_covers_the_entire_installation_budget() {
     let old = db.snapshot();
     for n in 2..MAX_INSTALLS {
         db.commit(&[put(ROWS, b"r", &[n as u8])]).unwrap();
-        assert_eq!(db.statuses.status(TxnId::new(n - 1)).unwrap(), None);
+        assert_eq!(db.core.statuses.status(TxnId::new(n - 1)).unwrap(), None);
         assert_eq!(
-            db.statuses.status(TxnId::new(n)).unwrap(),
+            db.core.statuses.status(TxnId::new(n)).unwrap(),
             Some(TransactionStatus::Committed(CommitSeq::new(n)))
         );
     }
@@ -385,7 +386,7 @@ fn one_live_status_covers_the_entire_installation_budget() {
     drop(db);
     let db = reopen(dir.path()).unwrap();
     for n in 1..MAX_INSTALLS {
-        assert_eq!(db.statuses.status(TxnId::new(n)).unwrap(), None);
+        assert_eq!(db.core.statuses.status(TxnId::new(n)).unwrap(), None);
     }
     let before = db.snapshot();
     let last = db.commit(&[put(ROWS, b"r", b"last")]).unwrap();
@@ -404,7 +405,10 @@ fn one_live_status_covers_the_entire_installation_budget() {
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         MvccLookup::Found(b"last".to_vec())
     );
-    assert_eq!(db.statuses.status(TxnId::new(MAX_INSTALLS)).unwrap(), None);
+    assert_eq!(
+        db.core.statuses.status(TxnId::new(MAX_INSTALLS)).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -454,8 +458,8 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
         matches!(db.commit(&writes), Err(ResidentError::Io(err)) if err.kind() == io::ErrorKind::StorageFull)
     );
     assert_eq!(lengths(), before);
-    assert!(db.objects[slot(INDEX).unwrap()].get().is_none());
-    assert_eq!(db.statuses.status(TxnId::new(2)).unwrap(), None);
+    assert!(db.core.objects[slot(INDEX).unwrap()].get().is_none());
+    assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
     assert_eq!(db.snapshot().cut(), old.cut());
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
     db.commit(&[put(ROWS, b"x", b"ok")]).unwrap();
@@ -586,7 +590,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
 
     let position = db.commit(&[put(ROWS, &[25], b"winner")]).unwrap();
     assert_eq!(position.csn.get(), 2);
-    assert_eq!(db.statuses.status(TxnId::new(2)).unwrap(), None);
+    assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
     assert_eq!(
         db.snapshot().lookup(ROWS, &[1]).unwrap(),
         MvccLookup::NotFound
@@ -609,7 +613,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         vec![(vec![0], b"seed".to_vec()), (vec![25], b"winner".to_vec())]
     );
     for owner in 1..=3 {
-        assert_eq!(db.statuses.status(TxnId::new(owner)).unwrap(), None);
+        assert_eq!(db.core.statuses.status(TxnId::new(owner)).unwrap(), None);
     }
     db.commit(&[put(INDEX, b"live", b"ok"), put(ROWS, &[0], b"updated")])
         .unwrap();
@@ -702,16 +706,20 @@ fn crash_child() {
         exit(42);
     }
     let db = if matches!(point.as_str(), "opened" | "published" | "ack") {
-        let mut db = reopen(path).unwrap();
+        let db = reopen(path).unwrap();
         if point == "opened" {
             exit(42);
         }
         if point == "published" {
             // After prefix publication, before completion or ACK.
-            db.frontier.after_publish = Some(|csn, visible| {
-                assert_eq!(visible, csn);
-                exit(42);
-            });
+            db.core
+                .frontier
+                .after_publish
+                .set(|csn, visible| {
+                    assert_eq!(visible, csn);
+                    exit(42);
+                })
+                .unwrap();
         }
         db
     } else {
@@ -756,8 +764,8 @@ fn recovered_head(
     owner: RecordOwner,
     identity: InstallIdentity,
 ) {
-    let tree = &db.objects[slot(object).unwrap()].get().unwrap().tree;
-    let BTreeLookup::Found(bytes) = tree.lookup(&db.buffer, key).unwrap() else {
+    let tree = &db.core.objects[slot(object).unwrap()].get().unwrap().tree;
+    let BTreeLookup::Found(bytes) = tree.lookup(&db.core.buffer, key).unwrap() else {
         panic!("missing physical record {object:?} {key:?}");
     };
     let record = MvccRecord::from_bytes(&bytes).unwrap();
@@ -770,12 +778,12 @@ fn check_recovered_pair(db: &ResidentDatabase, cut: u64, sealed: bool, follow_up
     let visible = cut + u64::from(follow_up);
     let last_owner = visible + u64::from(sealed);
     assert_eq!(view.cut().get(), visible);
-    assert_eq!(db.writer.lock().unwrap().last_owner, last_owner);
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, last_owner);
     for id in 1..=OBJECTS as u64 {
         let object = StorageObjectId::new(id);
         let known = matches!(object, ROWS | INDEX);
         assert_eq!(
-            db.objects[slot(object).unwrap()].get().is_some(),
+            db.core.objects[slot(object).unwrap()].get().is_some(),
             known && last_owner != 0
         );
         let expected = (known && visible != 0).then_some(CommitSeq::new(1));
@@ -827,7 +835,7 @@ fn check_recovered_pair(db: &ResidentDatabase, cut: u64, sealed: bool, follow_up
         // The physical loser survives even when neither object is visible.
         // A later commit must not reuse its identity or make it visible.
         let loser = TxnId::new(cut + 1);
-        assert_eq!(db.statuses.status(loser).unwrap(), None);
+        assert_eq!(db.core.statuses.status(loser).unwrap(), None);
         for (object, key, ordinal) in [(ROWS, b"r".as_slice(), 0), (INDEX, b"old", 1)] {
             recovered_head(
                 db,

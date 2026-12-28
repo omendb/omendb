@@ -31,10 +31,7 @@ pub(super) fn base(store: StoreIncarnation) -> LogRecord {
     }
 }
 
-pub(super) fn capture(
-    db: &ResidentDatabase,
-    writer: &mut Writer,
-) -> Result<Vec<u8>, OrderedCommitError> {
+pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, OrderedCommitError> {
     let mut out = header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
     let undo = db.undo.durable_version().map_or(0, VersionId::get);
@@ -151,9 +148,10 @@ impl Replay {
             }
             end = outcome_lsn;
         }
-        // Only one installer could have appended undo beyond the last
-        // complete installation. At exhaustion even that is impossible.
-        let spare = if state.last_owner < MAX_INSTALLS && state.seal.is_none() {
+        // Follower undo starts only after the leader installation was
+        // appended. It may precede the leader outcome, even on a seal retry.
+        // At most one batch can extend past the last complete installation.
+        let spare = if state.last_owner < MAX_INSTALLS {
             MAX_WRITES as u64
         } else {
             0

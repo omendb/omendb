@@ -8,9 +8,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 type Reply = Result<CommitPosition, ResidentError>;
 
 pub(super) enum Window {
+    Idle,
     Closed,
     Open,
     Joined(Preparation, SyncSender<Reply>),
+}
+
+struct Installation {
+    frame: Vec<u8>,
+    digest: u32,
 }
 
 struct Member<'a> {
@@ -21,7 +27,7 @@ struct Member<'a> {
 }
 
 struct Group<'a> {
-    db: &'a ResidentDatabase,
+    db: &'a Core,
     members: Vec<Member<'a>>,
     reply: Option<SyncSender<Reply>>,
     resolved: bool,
@@ -29,7 +35,7 @@ struct Group<'a> {
 
 impl Drop for Group<'_> {
     fn drop(&mut self) {
-        if !self.resolved {
+        if !self.resolved || std::thread::panicking() {
             // Fence before releasing member intents or waking a detached
             // follower. A complete prefix may still win during recovery.
             self.db.admission.require_recovery();
@@ -39,37 +45,99 @@ impl Drop for Group<'_> {
     }
 }
 
-impl ResidentDatabase {
-    // Ownership passes at insertion. Dropping the receiver cannot revoke
-    // the request or block the installer from completing another member.
-    pub(super) fn join(&self, prepared: Preparation) -> Result<Receiver<Reply>, ResidentError> {
-        let (send, receive) = sync_channel(1);
-        let mut window = self.window.lock().map_err(|_| ResidentError::Fenced)?;
-        if !matches!(*window, Window::Open) {
-            return Err(ResidentError::Busy);
+struct Request {
+    prepared: Preparation,
+    cancel: Option<Arc<AtomicBool>>,
+    reply: SyncSender<Reply>,
+}
+
+// Only the public handle owns the sender. Closing it drains the single
+// outstanding group and joins before the directory lease can be released.
+pub(super) struct Worker {
+    sender: Option<SyncSender<Request>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(super) fn start(core: Arc<Core>) -> io::Result<Self> {
+        let (sender, requests) = sync_channel::<Request>(1);
+        let thread = std::thread::Builder::new()
+            .name("seer-resident".into())
+            .spawn(move || {
+                while let Ok(request) = requests.recv() {
+                    let result = core.run(request.prepared, request.cancel.as_deref());
+                    *core.window.lock().unwrap_or_else(|e| e.into_inner()) = Window::Idle;
+                    let _ = request.reply.send(result);
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
-        *window = Window::Joined(prepared, send);
+    }
+}
+
+impl ResidentDatabase {
+    // Ownership passes at dispatch. Neither caller has to stay alive
+    // to complete an accepted decision or release the writer grant.
+    pub(super) fn dispatch(
+        &self,
+        prepared: Preparation,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Receiver<Reply>, ResidentError> {
+        let (reply, receive) = sync_channel(1);
+        let mut window = self.core.window.lock().map_err(|_| ResidentError::Fenced)?;
+        match *window {
+            Window::Idle => {
+                self.worker
+                    .sender
+                    .as_ref()
+                    .expect("live worker")
+                    .try_send(Request {
+                        prepared,
+                        cancel: cancel.cloned(),
+                        reply,
+                    })
+                    .map_err(|_| ResidentError::Fenced)?;
+                *window = Window::Closed;
+            }
+            Window::Open if cancel.is_none() => *window = Window::Joined(prepared, reply),
+            _ => return Err(ResidentError::Busy),
+        }
         Ok(receive)
     }
 
-    pub(super) fn submit(&self, prepared: Preparation, cancel: Option<&AtomicBool>) -> Reply {
-        let mut writer = match self.writer.try_lock() {
-            Ok(writer) => writer,
-            Err(TryLockError::Poisoned(_)) => return Err(ResidentError::Fenced),
-            Err(TryLockError::WouldBlock) => {
-                if cancel.is_some() {
-                    return Err(ResidentError::Busy);
-                }
-                return self
-                    .join(prepared)?
-                    .recv()
-                    .unwrap_or(Err(ResidentError::Fenced));
-            }
-        };
+    pub(super) fn submit(&self, prepared: Preparation, cancel: Option<&Arc<AtomicBool>>) -> Reply {
+        self.dispatch(prepared, cancel)?
+            .recv()
+            .unwrap_or(Err(ResidentError::Fenced))
+    }
+}
+
+impl Core {
+    fn run(&self, prepared: Preparation, cancel: Option<&AtomicBool>) -> Reply {
+        let mut writer = self.writer.lock().map_err(|_| ResidentError::Fenced)?;
         let _admission = self
             .admission
             .admit_commit()
             .map_err(|_| ResidentError::Fenced)?;
+        // A clean refusal before drain is retryable. An unwind, even in
+        // reservation, would kill the only worker and must fence the handle.
+        let mut group = Group {
+            db: self,
+            members: Vec::with_capacity(PREPARATION_SLOTS),
+            reply: None,
+            resolved: true,
+        };
         let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         if cancelled() {
             return Err(ResidentError::Cancelled);
@@ -80,16 +148,27 @@ impl ResidentDatabase {
             return Err(ResidentError::Cancelled);
         }
 
-        let mut group = Group {
-            db: self,
-            members: Vec::with_capacity(PREPARATION_SLOTS),
-            reply: None,
-            resolved: false,
-        };
+        group.resolved = false;
         self.drain(&mut writer)?;
         let prior = self.frontier.snapshot();
         *self.window.lock().map_err(|_| ResidentError::Fenced)? = Window::Open;
-        let mut end = group.append(&mut writer, prepared, cancel)?;
+        let leader = group.install(&mut writer, prepared)?;
+        self.appender
+            .append_resident_frame(&leader.frame)
+            .map_err(OrderedCommitError::from)?;
+        // Freeze the choice before any split can inherit it. The exclusive
+        // grant makes the projected CSN stable, but nothing is accepted yet.
+        let projected = if cancelled() {
+            None
+        } else {
+            Some(
+                self.appender
+                    .next_csn()
+                    .map_err(OrderedCommitError::from)?
+                    .ok_or(ResidentError::Limit)?,
+            )
+        };
+        let mut follower = None;
         // Never wait to fill a group, and never accept a join during sync.
         let window = std::mem::replace(
             &mut *self.window.lock().map_err(|_| ResidentError::Fenced)?,
@@ -110,13 +189,21 @@ impl ResidentDatabase {
                 let _ = reply.send(Err(error));
             } else {
                 group.reply = Some(reply);
-                // RDB3 replay folds the preceding outcome before the next
-                // image. Do likewise before a split can copy its owner. The
-                // assigned CSN is above every readable cut until group sync.
-                self.resolve_pages(&mut writer, first.ticket.map(AppendTicket::csn), prior)?;
+                self.resolve_pages(&mut writer, projected, prior)?;
                 writer.folded = Some(first.tx.id());
-                end = group.append(&mut writer, batch, None)?;
+                follower = Some(group.install(&mut writer, batch)?);
             }
+        }
+
+        // RDB3 keeps each installation adjacent to its outcome. All page
+        // access, undo I/O and image encoding precede the first decision.
+        let mut end = group.decide(0, leader.digest, projected)?;
+        if let Some(installation) = follower {
+            self.appender
+                .append_resident_frame(&installation.frame)
+                .map_err(OrderedCommitError::from)?;
+            let csn = CommitSeq::new(projected.unwrap_or(prior).get() + 1);
+            end = group.decide(1, installation.digest, Some(csn))?;
         }
         group.finish(prior, end)
     }
@@ -138,12 +225,11 @@ impl ResidentDatabase {
 }
 
 impl<'a> Group<'a> {
-    fn append(
+    fn install(
         &mut self,
         writer: &mut Writer,
         prepared: Preparation,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Lsn, ResidentError> {
+    ) -> Result<Installation, ResidentError> {
         let db = self.db;
         writer.last_owner += 1;
         let next = writer.last_owner;
@@ -195,28 +281,39 @@ impl<'a> Group<'a> {
             _credit: prepared._slot,
             ticket: None,
         });
-        let member = self.members.last_mut().expect("just pushed");
         let images = redo::capture(db, writer)?;
         let digest = crc32c::crc32c(&images);
-        db.appender
-            .append_resident_frame(LogRecord::ResidentInstall { owner, images })
-            .map_err(OrderedCommitError::from)?;
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            Ok(db
-                .appender
-                .append_resident_frame(LogRecord::ResidentOutcome {
-                    owner,
-                    commit: None,
-                    digest,
-                })
-                .map_err(OrderedCommitError::from)?)
-        } else {
-            let ticket = db
-                .appender
+        let frame = LogRecord::ResidentInstall { owner, images }.to_bytes()?;
+        Ok(Installation { frame, digest })
+    }
+
+    fn decide(
+        &mut self,
+        index: usize,
+        digest: u32,
+        projected: Option<CommitSeq>,
+    ) -> Result<Lsn, ResidentError> {
+        let member = &mut self.members[index];
+        let appender = &self.db.appender;
+        if let Some(csn) = projected {
+            let ticket = appender
                 .append_decision(&mut member.tx, Some(digest))
                 .map_err(OrderedCommitError::from)?;
+            if ticket.csn() != csn {
+                return Err(ResidentError::Invalid("unexpected resident sequence"));
+            }
             member.ticket = Some(ticket);
             Ok(ticket.decision_lsn())
+        } else {
+            let frame = LogRecord::ResidentOutcome {
+                owner: member.tx.id(),
+                commit: None,
+                digest,
+            }
+            .to_bytes()?;
+            Ok(appender
+                .append_resident_frame(&frame)
+                .map_err(OrderedCommitError::from)?)
         }
     }
 

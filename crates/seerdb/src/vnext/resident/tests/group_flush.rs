@@ -26,6 +26,7 @@ impl PausedWal {
 
 impl ResidentLog for PausedWal {
     fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+        assert_ne!(self.point, "reserve-unwind", "lost reservation worker");
         self.wal.reserve(append)
     }
 }
@@ -33,6 +34,16 @@ impl ResidentLog for PausedWal {
 impl LogDevice for PausedWal {
     fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
         let frame = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if frame == 2 && self.point == "group-staged" {
+            exit(42);
+        }
+        if frame == 3 && self.point == "group-prefix" {
+            self.wal.append(&bytes[..bytes.len() / 2])?;
+            exit(42);
+        }
+        if frame == 2 && self.point == "success" {
+            self.pause(frame);
+        }
         if frame == 4 && self.point == "group-torn" {
             self.wal.append(&bytes[..bytes.len() / 2])?;
             exit(42);
@@ -97,7 +108,15 @@ fn check(view: &ResidentSnapshot<'_>, leader: bool, follower: bool) {
     assert_eq!(view.range(INDEX, &[], &[255]).unwrap(), index);
 }
 
-pub(super) fn run(path: &Path, point: &str) {
+fn paused_store(
+    path: &Path,
+    point: &str,
+) -> (
+    ResidentDatabase,
+    Arc<PausedWal>,
+    mpsc::Receiver<usize>,
+    mpsc::Sender<()>,
+) {
     let store = reacquire(path);
     let wal = SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap();
     let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
@@ -113,9 +132,28 @@ pub(super) fn run(path: &Path, point: &str) {
         resume: Mutex::new(paused),
     });
     let db = ResidentDatabase::assemble(undo, device.clone(), replay).unwrap();
+    (db, device, wait, resume)
+}
+
+pub(super) fn run(path: &Path, point: &str) {
+    let (db, device, wait, resume) = paused_store(path, point);
     let old = db.snapshot();
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     let conflict = point == "conflict";
+    if point == "success" {
+        let barrier = device.clone();
+        assert!(
+            db.core
+                .frontier
+                .before_publish
+                .set(Box::new(move |end| {
+                    if end.get() == 3 {
+                        barrier.pause(5);
+                    }
+                }))
+                .is_ok()
+        );
+    }
     std::thread::scope(|scope| {
         let leader = scope.spawn(|| {
             db.commit_cancellable(
@@ -141,15 +179,18 @@ pub(super) fn run(path: &Path, point: &str) {
             let mut batch: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
             batch.push(put(INDEX, b"x", b"batch"));
             batch.push(put(CREATED, b"b", b"b"));
+            if matches!(point, "group-staged" | "group-prefix") {
+                batch.push(put(INDEX, b"extra", b"changed"));
+            }
             if point == "detached" {
                 let prepared = db.prepare(&batch, &cancel).unwrap();
-                drop(db.join(prepared).unwrap());
+                drop(db.dispatch(prepared, None).unwrap());
                 return None;
             }
             Some(db.commit(&batch))
         });
         let deadline = Instant::now() + TIMEOUT;
-        while !matches!(*db.window.lock().unwrap(), group::Window::Joined(..)) {
+        while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -163,6 +204,27 @@ pub(super) fn run(path: &Path, point: &str) {
             cancel.store(true, Ordering::Release);
         }
         resume.send(()).unwrap();
+        if point == "success" {
+            // At entry to the first decision append, even the follower's
+            // splits and ownership must already be in place.
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 2);
+            assert_eq!(
+                db.core.intents.owner(INDEX, b"x").unwrap(),
+                Some(TxnId::new(3))
+            );
+            assert!(
+                db.core.objects[0]
+                    .get()
+                    .unwrap()
+                    .tree
+                    .metadata()
+                    .next_page()
+                    .get()
+                    > 1
+            );
+            check(&db.snapshot(), false, false);
+            resume.send(()).unwrap();
+        }
         assert_eq!(
             wait.recv_timeout(TIMEOUT).unwrap(),
             if conflict { 2 } else { 4 }
@@ -171,16 +233,36 @@ pub(super) fn run(path: &Path, point: &str) {
         cancel.store(true, Ordering::Release);
         check(&db.snapshot(), false, false);
         assert!(!leader.is_finished());
-        assert_eq!(db.intents.owner(ROWS, b"r").unwrap(), Some(TxnId::new(2)));
+        assert_eq!(
+            db.core.intents.owner(ROWS, b"r").unwrap(),
+            Some(TxnId::new(2))
+        );
         if !conflict {
             assert_eq!(follower.is_finished(), point == "detached");
-            assert_eq!(db.intents.owner(INDEX, b"x").unwrap(), Some(TxnId::new(3)));
+            assert_eq!(
+                db.core.intents.owner(INDEX, b"x").unwrap(),
+                Some(TxnId::new(3))
+            );
             assert!(matches!(
                 db.commit(&[put(ROWS, b"third", b"x")]),
                 Err(ResidentError::Busy)
             ));
         }
         resume.send(()).unwrap();
+        if point == "success" {
+            // Both statuses are terminal, but a freshly acquired cut must
+            // still see neither member until the one prefix store.
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 5);
+            for id in [2, 3] {
+                assert_eq!(
+                    db.core.statuses.status(TxnId::new(id)).unwrap(),
+                    Some(TransactionStatus::Committed(CommitSeq::new(id)))
+                );
+            }
+            check(&db.snapshot(), false, false);
+            assert!(!leader.is_finished() && !follower.is_finished());
+            resume.send(()).unwrap();
+        }
         let first = leader.join();
         let second = follower.join().unwrap();
         if point == "detached" {
@@ -193,7 +275,7 @@ pub(super) fn run(path: &Path, point: &str) {
             if point == "error" {
                 assert!(first.unwrap().is_err());
             } else {
-                assert!(first.is_err());
+                assert!(matches!(first.unwrap(), Err(ResidentError::Fenced)));
             }
             assert!(matches!(second, Err(ResidentError::Fenced)));
             assert!(matches!(
@@ -217,7 +299,7 @@ pub(super) fn run(path: &Path, point: &str) {
         }
     });
     assert_eq!(device.syncs.load(Ordering::Relaxed), 1);
-    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
     if !matches!(point, "error" | "unwind") {
         check(&old, false, false);
         check(&db.snapshot(), point != "cancel", !conflict);
@@ -228,10 +310,70 @@ pub(super) fn run(path: &Path, point: &str) {
         )])
         .unwrap();
         for owner in 1..=if conflict { 2 } else { 3 } {
-            assert_eq!(db.statuses.status(TxnId::new(owner)).unwrap(), None);
+            assert_eq!(db.core.statuses.status(TxnId::new(owner)).unwrap(), None);
         }
         check(&old, false, false);
     }
+}
+
+#[test]
+fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(ResidentDatabase::create(dir.path()).unwrap());
+    let (db, device, _, _) = paused_store(dir.path(), "reserve-unwind");
+    let writes = [put(ROWS, b"r", b"new")];
+    for _ in 0..2 {
+        assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
+    }
+    assert_eq!(device.frames.load(Ordering::Relaxed), 0);
+    drop(device);
+    drop(db);
+    assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 0);
+}
+
+#[test]
+fn shutdown_drains_accepted_group_after_leader_unwind() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(ResidentDatabase::create(dir.path()).unwrap());
+    let (db, device, wait, resume) = paused_store(dir.path(), "shutdown");
+    drop(device);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let batch = db.prepare(&[put(ROWS, b"first", b"a")], &cancel).unwrap();
+    let leader = db.dispatch(batch, Some(&cancel)).unwrap();
+    assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+    let batch = db.prepare(&[put(ROWS, b"second", b"b")], &cancel).unwrap();
+    let follower = db.dispatch(batch, None).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4);
+    // The worker holds both decisions. Lose the leading caller and its
+    // cancellation handle while the WAL barrier has not yet returned.
+    let lost = std::panic::catch_unwind(move || {
+        let _pending = (leader, cancel);
+        panic!("caller disconnected");
+    });
+    assert!(lost.is_err());
+    assert_eq!(db.snapshot().cut().get(), 0);
+    let core = Arc::downgrade(&db.core);
+    let close = std::thread::spawn(move || drop(db));
+    assert!(matches!(
+        ResidentDatabase::open(dir.path()),
+        Err(ResidentError::Store(StoreError::Busy))
+    ));
+    resume.send(()).unwrap();
+    close.join().unwrap();
+    assert!(core.upgrade().is_none());
+    assert_eq!(follower.try_recv().unwrap().unwrap().csn.get(), 2);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().range(ROWS, &[], &[255]).unwrap(),
+        vec![
+            (b"first".to_vec(), b"a".to_vec()),
+            (b"second".to_vec(), b"b".to_vec())
+        ]
+    );
+    db.commit(&[put(ROWS, b"third", b"c")]).unwrap();
+    drop(db);
+    assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 3);
 }
 
 #[test]
@@ -273,6 +415,53 @@ fn dropping_the_reply_does_not_abandon_a_joined_batch() {
 }
 
 #[test]
+fn staged_history_survives_interrupted_leader_seal_and_is_trimmed() {
+    for point in ["group-staged", "group-prefix"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        db.commit(&[
+            put(ROWS, b"r", b"old"),
+            put(INDEX, b"old", b"r"),
+            put(INDEX, b"extra", b"original"),
+        ])
+        .unwrap();
+        drop(db);
+        crash(path, point);
+        let history = path.join(crate::vnext::store::UNDO_FILE_NAME);
+        let staged = fs::metadata(&history).unwrap().len();
+        let committed = point == "group-prefix";
+        if !committed {
+            crash(path, "seal");
+            crash(path, "seal");
+            assert_eq!(fs::metadata(&history).unwrap().len(), staged);
+        }
+        let db = reopen(path).unwrap();
+        assert!(fs::metadata(&history).unwrap().len() < staged);
+        assert_eq!(db.core.writer.lock().unwrap().last_owner, 2);
+        let view = db.snapshot();
+        assert_eq!(view.cut().get(), 1 + u64::from(committed));
+        let value = if committed { b"new" } else { b"old" };
+        assert_eq!(
+            view.lookup(ROWS, b"r").unwrap(),
+            MvccLookup::Found(value.to_vec())
+        );
+        assert_eq!(
+            view.lookup(INDEX, b"extra").unwrap(),
+            MvccLookup::Found(b"original".to_vec())
+        );
+        assert_eq!(view.lookup(CREATED, b"b").unwrap(), MvccLookup::NotFound);
+        db.commit(&[put(INDEX, b"extra", b"retry")]).unwrap();
+        drop(db);
+        let db = reopen(path).unwrap();
+        assert_eq!(
+            db.snapshot().lookup(INDEX, b"extra").unwrap(),
+            MvccLookup::Found(b"retry".to_vec())
+        );
+    }
+}
+
+#[test]
 fn grouped_restart_preserves_only_the_complete_decision_prefix() {
     for point in ["group-torn", "group-durable"] {
         let dir = tempfile::tempdir().unwrap();
@@ -282,11 +471,11 @@ fn grouped_restart_preserves_only_the_complete_decision_prefix() {
         crash(dir.path(), point);
         let db = reopen(dir.path()).unwrap();
         check(&db.snapshot(), true, point == "group-durable");
-        assert_eq!(db.writer.lock().unwrap().last_owner, 3);
+        assert_eq!(db.core.writer.lock().unwrap().last_owner, 3);
         db.commit(&[put(ROWS, b"after", b"ok")]).unwrap();
         drop(db);
         let db = reopen(dir.path()).unwrap();
-        assert_eq!(db.writer.lock().unwrap().last_owner, 4);
+        assert_eq!(db.core.writer.lock().unwrap().last_owner, 4);
         assert_eq!(
             db.snapshot().lookup(ROWS, b"after").unwrap(),
             MvccLookup::Found(b"ok".to_vec())

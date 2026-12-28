@@ -17,7 +17,9 @@ pub struct VisibilityFrontier {
     state: Mutex<FrontierState>,
     advanced: Condvar,
     #[cfg(test)]
-    pub(super) after_publish: Option<fn(CommitSeq, CommitSeq)>,
+    pub(super) before_publish: std::sync::OnceLock<Box<dyn Fn(CommitSeq) + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) after_publish: std::sync::OnceLock<fn(CommitSeq, CommitSeq)>,
 }
 
 #[derive(Default)]
@@ -43,7 +45,9 @@ impl VisibilityFrontier {
             }),
             advanced: Condvar::new(),
             #[cfg(test)]
-            after_publish: None,
+            before_publish: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_publish: std::sync::OnceLock::new(),
         }
     }
 
@@ -82,11 +86,15 @@ impl VisibilityFrontier {
         if state.recovery_required || visible != prior || end <= prior || !state.ready.is_empty() {
             return Err(VisibilityError::RecoveryRequired { visible, csn: end });
         }
+        #[cfg(test)]
+        if let Some(hook) = self.before_publish.get() {
+            hook(end);
+        }
         self.visible.store(end.get(), Ordering::Release);
         drop(state);
         self.advanced.notify_all();
         #[cfg(test)]
-        if let Some(hook) = self.after_publish {
+        if let Some(hook) = self.after_publish.get() {
             hook(end, self.snapshot());
         }
         Ok(())

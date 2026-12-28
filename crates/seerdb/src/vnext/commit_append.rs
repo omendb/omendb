@@ -54,13 +54,9 @@ impl CommitAppender {
 
     /// Serialized by the resident writer grant. Preparations and aborts
     /// share the decision log's I/O fence but consume no commit sequence.
-    pub(super) fn append_resident_frame(
-        &self,
-        frame: super::LogRecord,
-    ) -> Result<Lsn, CommitAppendError> {
-        let bytes = frame.to_bytes()?;
+    pub(super) fn append_resident_frame(&self, bytes: &[u8]) -> Result<Lsn, CommitAppendError> {
         self.log
-            .append_frame(&bytes)
+            .append_frame(bytes)
             .map_err(CommitAppendError::PhysicalAppend)
     }
 

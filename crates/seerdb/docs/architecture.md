@@ -33,20 +33,27 @@ RDB1 and RDB2 stores are rejected, not upgraded.
 
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving
-its original ordinal. It takes no snapshot or installation ID. One installer
-checks the current directory and frame budget and reads predecessors at
-the then-visible cut.
+its original ordinal. It takes no snapshot or installation ID. One worker
+per open store owns installation through publication. Dropping either reply
+does not cancel the work. Closing the handle drains the worker before
+releasing the store lease. Worker failure fences the handle for reopen.
 
 During the first installation, a second `commit` can hand off a disjoint
 batch. The installer never waits to fill a group. Overlapping keys, a closed
 group or a contending `commit_cancellable` return `Busy`. Each member keeps
-its own installation and outcome frames. One WAL sync covers both, followed
-by one visible-prefix advance. The group is not an atomic transaction:
-process loss can leave only the first decision complete.
+its own installation and outcome frames. The installer samples cancellation
+after appending the first installation. It finishes both batches' tree work,
+undo sync and image encoding before appending the first decision. One WAL
+sync covers both, followed by one visible-prefix advance.
+
+The group is not an atomic transaction: process loss can leave only the
+first decision complete. Even when the first outcome is missing, the undo
+file can contain one unreferenced batch from the second installation.
+Recovery trims that tail after validating the prefix and sealing any loser.
 
 At most two statuses remain live. Before the second member can split a
 page, the installer resolves the first member's heads and object creators
-to a terminal abort or an assigned CSN above the visible cut. Retirement
+to a terminal abort or a projected CSN above the visible cut. Retirement
 waits for readers holding raw copies, not for snapshots. Replay resolves
 each installation in turn and starts with no live statuses. It still reads
 the bounded WAL segment into memory.

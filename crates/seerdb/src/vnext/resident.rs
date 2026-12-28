@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const FRAMES: usize = 512;
 const PAGE_BYTES: usize = 512;
@@ -159,6 +159,11 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 /// Experimental resident store. Fixed limits keep every decision, including
 /// an all-pages split cascade, inside segment zero. Process-loss scope only.
 pub struct ResidentDatabase {
+    worker: group::Worker,
+    core: Arc<Core>,
+}
+
+struct Core {
     buffer: BufferPool,
     objects: Directory,
     preparing: Arc<AtomicUsize>,
@@ -209,11 +214,11 @@ impl ResidentDatabase {
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
         undo.trim_resident_tail(retained)?;
-        Ok(Self {
+        let core = Arc::new(Core {
             buffer,
             objects,
             preparing: Arc::new(AtomicUsize::new(0)),
-            window: Mutex::new(group::Window::Closed),
+            window: Mutex::new(group::Window::Idle),
             writer: Mutex::new(Writer {
                 reservation: Reservation::Wal(wal.clone()),
                 last_owner,
@@ -228,9 +233,13 @@ impl ResidentDatabase {
             frontier: VisibilityFrontier::new(cut),
             intents: WriteIntentTable::new(),
             admission: RuntimeAdmission::new(),
-        })
+        });
+        let worker = group::Worker::start(core.clone())?;
+        Ok(Self { worker, core })
     }
+}
 
+impl Core {
     // Drain before any new writer can move a head or copy it to undo.
     // Readers that copied an unresolved record must finish resolving it first.
     fn drain(&self, writer: &mut Writer) -> Result<(), ResidentError> {
@@ -281,7 +290,9 @@ impl ResidentDatabase {
         }
         Ok(())
     }
+}
 
+impl ResidentDatabase {
     /// Accept 1–32 writes; first use creates an object in this decision.
     /// A disjoint batch can join one in-progress installation for a shared
     /// WAL sync. Each caller still owns a distinct commit result. Contention
@@ -293,13 +304,13 @@ impl ResidentDatabase {
         self.submit(prepared, None)
     }
 
-    /// A cancellable caller can lead a group but never lends a borrowed
-    /// cancellation flag to another thread. Cancellation ends at submission
-    /// of this transaction's own WAL outcome.
+    /// A cancellable caller can lead a group. The installer retains its
+    /// own handle to the cancellation flag. Cancellation is sampled after
+    /// installation, before staging any follower that may move these heads.
     pub fn commit_cancellable(
         &self,
         writes: &[ResidentWrite<'_>],
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<CommitPosition, ResidentError> {
         let prepared = self.prepare(writes, cancel)?;
         self.submit(prepared, Some(cancel))
@@ -310,7 +321,8 @@ impl ResidentDatabase {
         writes: &[ResidentWrite<'_>],
         cancel: &AtomicBool,
     ) -> Result<Preparation, ResidentError> {
-        self.admission
+        self.core
+            .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
         if cancel.load(Ordering::Acquire) {
@@ -320,12 +332,13 @@ impl ResidentDatabase {
             return Err(ResidentError::Limit);
         }
         #[allow(deprecated, reason = "try_update is unavailable on Rust 1.89")]
-        self.preparing
+        self.core
+            .preparing
             .fetch_update(Ordering::Acquire, Ordering::Relaxed, |used| {
                 (used < PREPARATION_SLOTS).then_some(used + 1)
             })
             .map_err(|_| ResidentError::Busy)?;
-        let credit = PreparationSlot(self.preparing.clone());
+        let credit = PreparationSlot(self.core.preparing.clone());
         // The envelope is fixed-width for every owner, ordinal and undo ID.
         // Validate even superseded inputs without inventing a provisional ID.
         let scratch = [0u8; PAGE_BYTES];
@@ -338,7 +351,7 @@ impl ResidentDatabase {
             let encoded = scratch
                 .get(..mvcc::RECORD_HEADER_SIZE + len)
                 .ok_or(BTreeError::EntryTooLarge)?;
-            BTreeObject::check_inline(&self.buffer, write.key, encoded)?;
+            BTreeObject::check_inline(&self.core.buffer, write.key, encoded)?;
         }
         let effects = write_set::final_indices(writes.iter().map(|w| (w.object, w.key)))
             .map(|index| {
@@ -359,15 +372,15 @@ impl ResidentDatabase {
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
         ResidentSnapshot {
-            db: self,
-            cut: self.frontier.snapshot(),
+            db: &self.core,
+            cut: self.core.frontier.snapshot(),
         }
     }
 }
 
 /// Retains the originating store and one contiguous visibility cut.
 pub struct ResidentSnapshot<'a> {
-    db: &'a ResidentDatabase,
+    db: &'a Core,
     cut: CommitSeq,
 }
 
