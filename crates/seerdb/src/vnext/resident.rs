@@ -87,10 +87,14 @@ type Directory = [OnceLock<Object>; OBJECTS];
 type Versions = HashMap<PageKey, FrameVersion>;
 
 trait ResidentLog: LogDevice {
+    fn segment(&self) -> &SegmentedFileLogDevice;
     fn reserve(&self, append: Option<u64>) -> io::Result<()>;
 }
 
 impl ResidentLog for SegmentedFileLogDevice {
+    fn segment(&self) -> &SegmentedFileLogDevice {
+        self
+    }
     fn reserve(&self, append: Option<u64>) -> io::Result<()> {
         self.reserve_resident(append)
     }
@@ -160,6 +164,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 /// an all-pages split cascade, inside segment zero. Process-loss scope only.
 pub struct ResidentDatabase {
     worker: group::Worker,
+    checkpoint: Mutex<Arc<dyn ResidentLog>>,
     core: Arc<Core>,
 }
 
@@ -185,7 +190,23 @@ impl ResidentDatabase {
         let wal = Arc::new(SegmentedFileLogDevice::create(&store, CONFIG)?);
         let base = redo::base(store.incarnation()).to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
+        redo::initialize(&wal)?;
         Self::assemble(undo, wal, redo::Replay::default())
+    }
+
+    /// Publish a physical restart base and return its complete decision
+    /// prefix. This can include decisions still awaiting live publication.
+    /// The bounded resident format retains the full WAL and undo files.
+    pub fn checkpoint(&self) -> Result<CommitSeq, ResidentError> {
+        let log = self.checkpoint.try_lock().map_err(|err| match err {
+            std::sync::TryLockError::WouldBlock => ResidentError::Busy,
+            std::sync::TryLockError::Poisoned(_) => ResidentError::Fenced,
+        })?;
+        self.core
+            .admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        redo::checkpoint(log.segment(), &self.core.undo)
     }
 
     pub fn open(path: &Path) -> Result<Self, ResidentError> {
@@ -228,14 +249,18 @@ impl ResidentDatabase {
             }),
             copies: RwLock::new(()),
             undo,
-            appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
+            appender: CommitAppender::new(Arc::new(DurableLog::new(wal.clone())), cut),
             statuses,
             frontier: VisibilityFrontier::new(cut),
             intents: WriteIntentTable::new(),
             admission: RuntimeAdmission::new(),
         });
         let worker = group::Worker::start(core.clone())?;
-        Ok(Self { worker, core })
+        Ok(Self {
+            worker,
+            checkpoint: Mutex::new(wal),
+            core,
+        })
     }
 }
 

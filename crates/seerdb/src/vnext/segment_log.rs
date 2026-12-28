@@ -274,35 +274,29 @@ impl SegmentedFileLogDevice {
         Ok(())
     }
 
-    /// Resident replay retains one bounded byte buffer, not a decoded
-    /// installation and outcome for every transaction in the segment.
-    pub(super) fn resident_records(
-        &self,
-    ) -> io::Result<impl Iterator<Item = io::Result<(Lsn, LogRecord)>>> {
-        let directory = self._lease.wal_directory();
-        if list_segments(&directory, true)? != [0] {
-            return Err(corrupt("expected only resident segment zero"));
-        }
-        let path = segment_path(&directory, 0);
-        let bytes = read_segment(&path, self.config.segment_bytes)?;
-        validate_segment_header(&bytes, self.store, 0, &path)?;
-        let mut offset = 0;
-        Ok(std::iter::from_fn(move || {
-            let body = &bytes[WAL_HEADER_BYTES..];
-            if offset == body.len() {
-                return None;
+    pub(super) fn resident_directory(&self) -> &Path {
+        self._lease.directory()
+    }
+
+    // Capture only the append boundary under the writer's lock. Segment
+    // zero is append-only and retained for this resident store's lifetime.
+    pub(super) fn resident_prefix(&self) -> io::Result<Vec<u8>> {
+        let end = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("WAL state poisoned"))?;
+            if state.segment != 0 || state.offset > self.config.segment_bytes {
+                return Err(corrupt("expected only resident segment zero"));
             }
-            let Ok(frame) = next_frame(body, &mut offset) else {
-                offset = body.len();
-                return Some(Err(corrupt("invalid resident WAL frame")));
-            };
-            Some(
-                frame
-                    .end_lsn(0, WAL_HEADER_BYTES as u64)
-                    .map(|lsn| (lsn, frame.into_record()))
-                    .ok_or_else(|| corrupt("resident WAL offset overflow")),
-            )
-        }))
+            state.offset
+        };
+        let path = segment_path(&self._lease.wal_directory(), 0);
+        let mut bytes =
+            vec![0; usize::try_from(end).map_err(|_| corrupt("resident WAL too large"))?];
+        File::open(&path)?.read_exact(&mut bytes)?;
+        validate_segment_header(&bytes, self.store, 0, &path)?;
+        Ok(bytes)
     }
 
     /// Store incarnation bound to this device.

@@ -1,3 +1,4 @@
+pub(super) mod checkpoint;
 mod group_flush;
 
 use super::*;
@@ -126,6 +127,9 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         resume: Mutex<mpsc::Receiver<()>>,
     }
     impl ResidentLog for Pause {
+        fn segment(&self) -> &SegmentedFileLogDevice {
+            &self.wal
+        }
         fn reserve(&self, append: Option<u64>) -> io::Result<()> {
             self.wal.reserve(append)
         }
@@ -418,6 +422,9 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
         calls: std::sync::atomic::AtomicUsize,
     }
     impl ResidentLog for RefuseOnce {
+        fn segment(&self) -> &SegmentedFileLogDevice {
+            &self.wal
+        }
         fn reserve(&self, append: Option<u64>) -> io::Result<()> {
             assert_eq!(append, None);
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -540,6 +547,9 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         cancel: Arc<AtomicBool>,
     }
     impl ResidentLog for CancelAfterInstall {
+        fn segment(&self) -> &SegmentedFileLogDevice {
+            &self.wal
+        }
         fn reserve(&self, append: Option<u64>) -> io::Result<()> {
             self.wal.reserve(append)
         }
@@ -588,6 +598,9 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         MvccLookup::Found(b"seed".to_vec())
     );
 
+    // The checkpoint owns the loser's physical split, but not its rows
+    // or provisional directory entry's logical existence.
+    assert_eq!(db.checkpoint().unwrap().get(), 1);
     let position = db.commit(&[put(ROWS, &[25], b"winner")]).unwrap();
     assert_eq!(position.csn.get(), 2);
     assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
@@ -645,6 +658,9 @@ struct CrashWal {
 }
 
 impl ResidentLog for CrashWal {
+    fn segment(&self) -> &SegmentedFileLogDevice {
+        &self.inner
+    }
     fn reserve(&self, append: Option<u64>) -> io::Result<()> {
         self.inner.reserve(append)
     }
@@ -695,6 +711,10 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("checkpoint-") {
+        reopen(path).unwrap().checkpoint().unwrap();
+        panic!("checkpoint did not exit at {point}");
+    }
     if point.starts_with("group-") {
         group_flush::run(path, &point);
         panic!("group did not exit at {point}");

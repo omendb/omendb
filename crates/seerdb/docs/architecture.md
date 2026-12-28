@@ -23,13 +23,26 @@ complete checkpoint and the required committed log and history, not just
 written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
-`vnext::ResidentDatabase` exercises process-loss recovery from an empty
-base. The experimental RDB3 format logs installed page images and object
+`vnext::ResidentDatabase` exercises process-loss recovery from a physical
+checkpoint. The experimental RDB4 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
 as aborted on reopen, after validating the tree graph and required undo.
-RDB1 and RDB2 stores are rejected, not upgraded.
+Earlier resident formats are rejected, not upgraded.
+
+`checkpoint()` captures a complete WAL frame boundary without draining the
+writer. It replays the suffix since the previous base into a private map,
+forces the WAL through the cut and replaces `resident.base` by synced rename.
+The file contains the complete resolved map, directory, undo watermark and
+a checksummed WAL prefix anchor. If the cut ends inside a transaction, replay
+resumes at its installation. Only restart can seal a missing terminal outcome.
+The returned decision prefix can lead live visibility and is not an ACK.
+
+Restart requires the selected base, including for a new empty store. It
+never promotes a scratch build or silently falls back to an older base.
+Checkpointing rewrites the whole map and retains the entire WAL and undo.
+It does not extend the installation budget.
 
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving
@@ -58,7 +71,7 @@ waits for readers holding raw copies, not for snapshots. Replay resolves
 each installation in turn and starts with no live statuses. It still reads
 the bounded WAL segment into memory.
 
-RDB3 allows 128 installations including aborts, 32 objects, 32 inline
+RDB4 allows 128 installations including aborts, 32 objects, 32 inline
 writes per batch and 512 resident 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.
@@ -71,5 +84,5 @@ effect, up to 4,096 records. Recovery checks both file bounds and reserves
 space for a missing final abort before appending it. Reservation failure
 before installation leaves the store readable and the write retryable.
 Unsupported filesystems cannot accept writes. This does not guarantee
-space after a crash or qualify device failures, checkpoint rotation or
-durable page eviction.
+space after a crash or qualify device failures, WAL recycling or durable
+page eviction.

@@ -25,6 +25,9 @@ impl PausedWal {
 }
 
 impl ResidentLog for PausedWal {
+    fn segment(&self) -> &SegmentedFileLogDevice {
+        &self.wal
+    }
     fn reserve(&self, append: Option<u64>) -> io::Result<()> {
         assert_ne!(self.point, "reserve-unwind", "lost reservation worker");
         self.wal.reserve(append)
@@ -171,6 +174,9 @@ pub(super) fn run(path: &Path, point: &str) {
             )
         });
         assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+        // The first installation is on disk but has no decision. Pin it,
+        // including when the next operation is a process exit or abort.
+        assert_eq!(db.checkpoint().unwrap().get(), 1);
         let follower = scope.spawn(|| {
             if conflict {
                 return Some(db.commit(&[put(ROWS, b"r", b"conflict")]));
@@ -229,6 +235,11 @@ pub(super) fn run(path: &Path, point: &str) {
             wait.recv_timeout(TIMEOUT).unwrap(),
             if conflict { 2 } else { 4 }
         );
+        if point == "success" {
+            // Checkpoint closure follows complete WAL, not live visibility.
+            assert_eq!(db.checkpoint().unwrap().get(), 3);
+            assert_eq!(db.snapshot().cut().get(), 1);
+        }
         // Cancellation after submission cannot revoke a decision.
         cancel.store(true, Ordering::Release);
         check(&db.snapshot(), false, false);

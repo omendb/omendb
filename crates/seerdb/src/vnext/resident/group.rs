@@ -195,7 +195,7 @@ impl Core {
             }
         }
 
-        // RDB3 keeps each installation adjacent to its outcome. All page
+        // RDB4 keeps each installation adjacent to its outcome. All page
         // access, undo I/O and image encoding precede the first decision.
         let mut end = group.decide(0, leader.digest, projected)?;
         if let Some(installation) = follower {

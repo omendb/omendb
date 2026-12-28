@@ -2,13 +2,15 @@
 //! those of losers. A separate outcome binds the installation digest. Owners
 //! are contiguous across installations; CSNs advance only for commits.
 
+mod checkpoint;
 use super::*;
 use ResidentError::Invalid;
+pub(super) use checkpoint::{checkpoint, initialize};
 use std::collections::BTreeMap;
 
 // Fixed format: authoritative v4 inline trees, 512-byte pages, no reuse.
 // Even the largest legal history fits segment zero; rotation is not recovery.
-const FORMAT: &[u8] = b"RDB3";
+const FORMAT: &[u8] = b"RDB4";
 // The empty base has an owner, format and store ID. A full installation
 // also names an undo watermark, directory count and every page. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
@@ -86,81 +88,95 @@ fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
     ))
 }
 
+fn frame(bytes: &[u8], offset: &mut usize) -> Result<LogRecord, ResidentError> {
+    crate::vnext::log::next_frame(bytes, offset)
+        .map(|frame| frame.into_record())
+        .map_err(|_| Invalid("invalid resident frame"))
+}
+
 impl Replay {
     pub(super) fn read(
         wal: &SegmentedFileLogDevice,
         undo: &UndoStore,
     ) -> Result<Self, ResidentError> {
-        let mut records = wal.resident_records()?;
-        let (mut end, first) = records
-            .next()
-            .transpose()?
-            .ok_or(Invalid("missing empty base"))?;
-        if end.segment() != 0 || first != base(wal.store()) {
-            return Err(Invalid("wrong base or format"));
-        }
-        let mut state = Self::default();
-        let expected = header(wal.store());
-        while let Some((lsn, record)) = records.next().transpose()? {
-            let LogRecord::ResidentInstall { owner, images } = record else {
+        let bytes = wal.resident_prefix()?;
+        let (mut state, resume) = checkpoint::load(wal, &bytes, undo)?;
+        state.advance(&bytes, resume, undo, true)?;
+        state.check_tail(undo)?;
+        wal.sync_through(checkpoint::lsn(&bytes)?)?;
+        Ok(state)
+    }
+
+    // Pairs are adjacent. At a temporary boundary pin a crossing
+    // installation from its first byte; only startup can declare a loser.
+    fn advance(
+        &mut self,
+        bytes: &[u8],
+        mut offset: usize,
+        undo: &UndoStore,
+        terminal: bool,
+    ) -> Result<usize, ResidentError> {
+        let expected = header(undo.store());
+        while offset < bytes.len() {
+            let start = offset;
+            let LogRecord::ResidentInstall { owner, images } = frame(bytes, &mut offset)? else {
                 return Err(Invalid("expected resident installation"));
             };
-            if lsn.segment() != 0
-                || owner.get() != state.last_owner + 1
-                || owner.get() > MAX_INSTALLS
-            {
+            if owner.get() != self.last_owner + 1 || owner.get() > MAX_INSTALLS {
                 return Err(Invalid("noncontiguous installation history"));
             }
             let input = images
                 .strip_prefix(expected.as_slice())
                 .ok_or(Invalid("wrong store or format"))?;
-            state.last_owner = owner.get();
             let digest = crc32c::crc32c(&images);
-            let Some((outcome_lsn, outcome)) = records.next().transpose()? else {
-                // Only the terminal installation can lack its outcome. Seal
-                // it as a loser after graph validation, before admitting writes.
-                state.seal = Some(LogRecord::ResidentOutcome {
+            if offset == bytes.len() && !terminal {
+                return Ok(start);
+            }
+            self.last_owner = owner.get();
+            if offset == bytes.len() {
+                self.seal = Some(LogRecord::ResidentOutcome {
                     owner,
                     commit: None,
                     digest,
                 });
-                state.apply(owner, None, input, undo)?;
-                end = lsn;
+                self.apply(owner, None, input, undo)?;
                 break;
-            };
+            }
             let LogRecord::ResidentOutcome {
                 owner: actual,
                 commit,
                 digest: actual_digest,
-            } = outcome
+            } = frame(bytes, &mut offset)?
             else {
                 return Err(Invalid("missing interior outcome"));
             };
-            if outcome_lsn.segment() != 0 || actual != owner || actual_digest != digest {
+            if actual != owner || actual_digest != digest {
                 return Err(Invalid("outcome does not match installation"));
             }
-            if commit.is_some_and(|csn| csn.get() != state.cut.get() + 1) {
+            if commit.is_some_and(|csn| csn.get() != self.cut.get() + 1) {
                 return Err(Invalid("noncontiguous decision history"));
             }
-            state.apply(owner, commit, input, undo)?;
+            self.apply(owner, commit, input, undo)?;
             if let Some(csn) = commit {
-                state.cut = csn;
+                self.cut = csn;
             }
-            end = outcome_lsn;
         }
+        Ok(offset)
+    }
+
+    fn check_tail(&self, undo: &UndoStore) -> Result<(), ResidentError> {
         // Follower undo starts only after the leader installation was
         // appended. It may precede the leader outcome, even on a seal retry.
         // At most one batch can extend past the last complete installation.
-        let spare = if state.last_owner < MAX_INSTALLS {
+        let spare = if self.last_owner < MAX_INSTALLS {
             MAX_WRITES as u64
         } else {
             0
         };
-        if undo.durable_version().map_or(0, VersionId::get) > state.undo + spare {
+        if undo.durable_version().map_or(0, VersionId::get) > self.undo + spare {
             return Err(Invalid("unexpected resident undo tail"));
         }
-        wal.sync_through(end)?;
-        Ok(state)
+        Ok(())
     }
 
     fn apply(
@@ -249,16 +265,16 @@ impl Replay {
     }
 
     pub(super) fn install(
-        self,
+        &self,
         buffer: &BufferPool,
         objects: &Directory,
         versions: &mut Versions,
     ) -> Result<u64, ResidentError> {
-        for (key, bytes) in self.pages {
-            let guard = buffer.create_page(key, &bytes)?;
+        for (&key, bytes) in &self.pages {
+            let guard = buffer.create_page(key, bytes)?;
             versions.insert(key, guard.stable_version()?);
         }
-        for (id, (creator, meta)) in self.objects {
+        for (&id, &(creator, meta)) in &self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;
             let created = (creator != 0).then_some(CommitSeq::new(creator));
             tree.validate_resident(buffer, created, self.cut, self.undo)?;
