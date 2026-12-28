@@ -24,6 +24,7 @@ mod page_image;
 mod page_map;
 mod page_store;
 mod recovery;
+mod resident;
 mod runtime_admission;
 mod segment_log;
 mod store;
@@ -78,6 +79,7 @@ pub use page_image::{ImageLocation, PageImageMetadata};
 pub use page_map::{PageMap, PageMapEntry, PageMapId, PageMapRef};
 pub use page_store::{PageStoreError, PageStoreOperation, PersistentPageIo};
 pub use recovery::{RecoveredTransaction, RecoveryAssembler, RecoveryError};
+pub use resident::{ResidentDatabase, ResidentError, ResidentSnapshot, ResidentWrite};
 pub use runtime_admission::{
     CheckpointAdmission, CommitAdmission, RuntimeAdmission, RuntimeAdmissionError,
     RuntimeAdmissionState,

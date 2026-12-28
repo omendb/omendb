@@ -269,6 +269,32 @@ impl UndoStore {
         Ok(VersionId::new(latest))
     }
 
+    /// Exclusive startup only. A resident decision covers a dense prefix;
+    /// no image, external reader or other writer can reference the remainder.
+    /// This is not a general undo GC operation.
+    pub(super) fn trim_resident_tail(&mut self, retained: u64) -> Result<(), UndoStoreError> {
+        let state = self.state.get_mut().map_err(|_| UndoStoreError::Poisoned)?;
+        let count = usize::try_from(retained).map_err(|_| UndoStoreError::VersionIdExhausted)?;
+        if count > state.index.len() {
+            return Err(UndoStoreError::Corruption("missing resident before-images"));
+        }
+        if let Some(first_unused) = state.index.get(count) {
+            let end = first_unused.offset;
+            state
+                .file
+                .set_len(end)
+                .and_then(|()| sync_file_all(&state.file, self.sync_class))
+                .map_err(|source| UndoStoreError::Io {
+                    operation: UndoIoOperation::Repair,
+                    source,
+                })?;
+            state.index.truncate(count);
+            state.end_offset = end;
+            self.durable_version.store(retained, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Highest undo version confirmed durable by this open handle.
     #[must_use]
     pub fn durable_version(&self) -> Option<VersionId> {
@@ -302,7 +328,7 @@ pub enum UndoIoOperation {
     Read,
     /// Synchronizing the durability frontier.
     Sync,
-    /// Truncating and synchronizing an incomplete final frame during recovery.
+    /// Truncating and synchronizing an incomplete or unreachable tail during recovery.
     Repair,
 }
 

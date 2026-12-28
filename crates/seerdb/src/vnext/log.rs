@@ -1,10 +1,9 @@
 //! Log-authoritative record framing for storage-kernel vNext.
 //!
 //! This codec is intentionally independent of the current generation-COW WAL
-//! record enum. vNext records transaction-scoped logical mutations followed by
-//! a durable commit decision. Recovery may see interleaved transaction records,
-//! but a transaction becomes replayable only after its commit decision validates
-//! the expected mutation count and digest.
+//! record enum. Logical streams use mutations followed by a decision binding
+//! their count and digest. Resident streams use a base followed by single-frame
+//! physical decisions. Their replay paths reject mixed streams.
 //!
 //! The fixed header has its own checksum, including the length. Recovery must
 //! validate it before using the length to classify an incomplete final append.
@@ -167,12 +166,14 @@ impl CommitDecision {
     }
 }
 
-/// Versioned vNext logical WAL record.
+/// Versioned vNext WAL frame. Resident decisions bind their physical
+/// after-images in one frame, never as a second logical commit.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LogRecord {
     Mutation(LoggedMutation),
     Commit(CommitDecision),
     Abort(TxnId),
+    Resident { csn: CommitSeq, images: Vec<u8> },
 }
 
 /// One decoded record together with its end offset in the parsed byte slice.
@@ -223,6 +224,11 @@ impl LogRecord {
             Self::Mutation(mutation) => (1u8, encode_mutation_payload(mutation)?),
             Self::Commit(decision) => (2u8, encode_commit_payload(*decision)),
             Self::Abort(txn_id) => (3u8, txn_id.get().to_le_bytes().to_vec()),
+            Self::Resident { csn, images } => {
+                let mut payload = csn.get().to_le_bytes().to_vec();
+                payload.extend_from_slice(images);
+                (4u8, payload)
+            }
         };
 
         let length = (RECORD_HEADER_SIZE - 4)
@@ -326,7 +332,7 @@ fn valid_record_header(header: &[u8]) -> bool {
         return false;
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != LOG_FORMAT_VERSION || header[7] != 0 || !matches!(header[6], 1..=3) {
+    if version != LOG_FORMAT_VERSION || header[7] != 0 || !matches!(header[6], 1..=4) {
         return false;
     }
     read_u32(header, HEADER_CHECKSUM_OFFSET)
@@ -389,6 +395,10 @@ fn decode_complete_record(frame: &[u8]) -> Option<LogRecord> {
             let txn = read_u64(payload, 0)?;
             (payload.len() == 8).then_some(LogRecord::Abort(TxnId::new(txn)))
         }
+        4 => Some(LogRecord::Resident {
+            csn: CommitSeq::new(read_u64(payload, 0)?),
+            images: payload[8..].to_vec(),
+        }),
         _ => None,
     }
 }

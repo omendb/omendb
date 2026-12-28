@@ -2,7 +2,7 @@
 //!
 //! [`TransactionDatabase`] provides snapshot reads and atomic multi-tree writes
 //! over the generation-based [`DB`]. SQL semantics and row codecs live in OmenDB.
-//! The WAL-first buffered ordered runtime in [`vnext`] does not serve SQL.
+//! The experimental ordered runtime in [`vnext`] does not serve SQL.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 

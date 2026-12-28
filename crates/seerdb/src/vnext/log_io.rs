@@ -73,6 +73,18 @@ impl PreparedLogBatch {
         Self::from_decision(CommitDecision::new(txn_id, csn, count, digest), mutations)
     }
 
+    pub(super) fn resident(
+        txn_id: TxnId,
+        csn: CommitSeq,
+        images: Vec<u8>,
+    ) -> Result<Self, LogEncodeError> {
+        Ok(Self {
+            txn_id,
+            csn,
+            bytes: LogRecord::Resident { csn, images }.to_bytes()?,
+        })
+    }
+
     fn from_decision(
         decision: CommitDecision,
         mutations: &[LoggedMutation],

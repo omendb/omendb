@@ -49,6 +49,14 @@ impl CommitAppender {
         &self,
         transaction: &mut Transaction,
     ) -> Result<AppendTicket, CommitAppendError> {
+        self.append_decision(transaction, None)
+    }
+
+    pub(super) fn append_decision(
+        &self,
+        transaction: &mut Transaction,
+        images: Option<Vec<u8>>,
+    ) -> Result<AppendTicket, CommitAppendError> {
         if transaction.phase() != TransactionPhase::Validating {
             return Err(CommitAppendError::WrongPhase(transaction.phase()));
         }
@@ -67,7 +75,15 @@ impl CommitAppender {
 
         // This is deliberately before `mark_prepared`: oversized/encoding
         // failures remain cleanly abortable and consume neither CSN nor WAL.
-        let batch = PreparedLogBatch::for_commit(transaction.id(), csn, transaction.mutations())?;
+        let batch = match images {
+            Some(images) => {
+                if transaction.id().get() != raw_csn {
+                    return Err(CommitAppendError::ResidentSequenceMismatch);
+                }
+                PreparedLogBatch::resident(transaction.id(), csn, images)?
+            }
+            None => PreparedLogBatch::for_commit(transaction.id(), csn, transaction.mutations())?,
+        };
         transaction.mark_prepared(csn)?;
 
         let ticket = match self.log.append(&batch) {
@@ -129,6 +145,8 @@ impl CommitAppender {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommitAppendError {
+    #[error("resident owner does not match the next single-writer decision")]
+    ResidentSequenceMismatch,
     #[error("commit append requires a validating transaction, found {0:?}")]
     WrongPhase(TransactionPhase),
     #[error("commit append lane is poisoned")]

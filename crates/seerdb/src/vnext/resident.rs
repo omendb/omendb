@@ -1,0 +1,303 @@
+//! Bounded, single-installer store for qualifying resident physical replay.
+//!
+//! The first write creates an authoritative object; creation and all page
+//! changes share one checksummed decision. There is no page writeback, log
+//! recycling, object deletion or user-visible prepared transaction. A lost
+//! installer cannot have contributed pages to another writer's decision.
+
+mod redo;
+#[cfg(test)]
+mod tests;
+
+use super::*;
+use durable_fs::SyncClass;
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+
+const FRAMES: usize = 512;
+const PAGE_BYTES: usize = 512;
+const OBJECTS: usize = 32;
+const MAX_WRITES: usize = 32;
+const MAX_COMMITS: u64 = 128;
+const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
+    segment_bytes: 64 * 1024 * 1024,
+    sync_class: SyncClass::KernelBarrier,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResidentError {
+    #[error("resident transaction exceeds object, record or decision limits")]
+    Limit,
+    #[error("resident writer is busy")]
+    Busy,
+    #[error("resident store requires reopen")]
+    Fenced,
+    #[error("invalid resident recovery input: {0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Undo(#[from] UndoStoreError),
+    #[error(transparent)]
+    Buffer(#[from] BufferError),
+    #[error(transparent)]
+    Tree(#[from] BTreeError),
+    #[error(transparent)]
+    Status(#[from] StatusTableError),
+    #[error(transparent)]
+    Commit(#[from] OrderedCommitError),
+    #[error(transparent)]
+    Read(#[from] OrderedMvccReadError),
+    #[error(transparent)]
+    Encode(#[from] LogEncodeError),
+}
+
+/// One inline write. Object IDs are 1..=32; None installs a tombstone.
+pub struct ResidentWrite<'a> {
+    pub object: StorageObjectId,
+    pub key: &'a [u8],
+    pub value: Option<&'a [u8]>,
+}
+
+struct Object {
+    created: CommitSeq,
+    tree: BTreeObject,
+}
+
+type Directory = [OnceLock<Object>; OBJECTS];
+type Versions = HashMap<PageKey, FrameVersion>;
+
+fn descriptor(id: StorageObjectId) -> StorageObjectDescriptor {
+    StorageObjectDescriptor::new(id, ObjectAuthority::Authoritative)
+}
+
+fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
+    if !(1..=OBJECTS as u64).contains(&id.get()) {
+        return Err(ResidentError::Limit);
+    }
+    Ok(id.get() as usize - 1)
+}
+
+/// Experimental resident store. Fixed limits keep every decision, including
+/// an all-pages split cascade, inside segment zero. Process-loss scope only.
+pub struct ResidentDatabase {
+    buffer: BufferPool,
+    objects: Directory,
+    writer: Mutex<Versions>,
+    undo: UndoStore,
+    appender: CommitAppender,
+    statuses: TransactionStatusTable,
+    frontier: VisibilityFrontier,
+    intents: WriteIntentTable,
+    admission: RuntimeAdmission,
+}
+
+impl ResidentDatabase {
+    pub fn create(path: &Path) -> Result<Self, ResidentError> {
+        let store = StoreDirectory::create(path)?;
+        let undo = UndoStore::create(&store, CONFIG.sync_class)?;
+        let wal = Arc::new(SegmentedFileLogDevice::create(&store, CONFIG)?);
+        let base = redo::base(store.incarnation()).to_bytes()?;
+        wal.sync_through(wal.append(&base)?)?;
+        Self::assemble(undo, wal, redo::Replay::default())
+    }
+
+    pub fn open(path: &Path) -> Result<Self, ResidentError> {
+        let store = StoreDirectory::open(path, None)?;
+        let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG)?);
+        let undo = UndoStore::open(&store, CONFIG.sync_class)?;
+        let recovered = redo::Replay::read(&wal, &undo)?;
+        Self::assemble(undo, wal, recovered)
+    }
+
+    fn assemble(
+        mut undo: UndoStore,
+        wal: Arc<dyn LogDevice>,
+        replay: redo::Replay,
+    ) -> Result<Self, ResidentError> {
+        let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
+        let objects = std::array::from_fn(|_| OnceLock::new());
+        let mut versions = HashMap::new();
+        let cut = replay.cut;
+        let retained = replay.install(&buffer, &objects, &mut versions)?;
+        undo.trim_resident_tail(retained)?;
+        let statuses = TransactionStatusTable::new();
+        for id in 1..=cut.get() {
+            statuses.recover_committed(TxnId::new(id), CommitSeq::new(id))?;
+        }
+        Ok(Self {
+            buffer,
+            objects,
+            writer: Mutex::new(versions),
+            undo,
+            appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
+            statuses,
+            frontier: VisibilityFrontier::new(cut),
+            intents: WriteIntentTable::new(),
+            admission: RuntimeAdmission::new(),
+        })
+    }
+
+    /// Accept 1–32 writes; first use creates an object in this decision.
+    /// At most 128 decisions fit this format. Preflight refusals leave the
+    /// store writable. Once shared state is
+    /// touched, failure requires reopen: no later frame may inherit a loser's
+    /// edits or reuse its installation identity in this process.
+    pub fn commit(&self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
+        let mut versions = self.writer.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => ResidentError::Busy,
+            TryLockError::Poisoned(_) => ResidentError::Fenced,
+        })?;
+        self.admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        let next = self.frontier.snapshot().get() + 1;
+        if writes.is_empty() || writes.len() > MAX_WRITES || next > MAX_COMMITS {
+            return Err(ResidentError::Limit);
+        }
+        // IDs are never handed out before publication. With one writer and no
+        // surviving undecided pages, the next decision is also its owner ID.
+        let owner = TxnId::new(next);
+        let mut create = [false; OBJECTS];
+        for write in writes {
+            let index = slot(write.object)?;
+            create[index] = self.objects[index].get().is_none();
+            if write.key.len() > PAGE_BYTES || write.value.is_some_and(|v| v.len() > PAGE_BYTES) {
+                return Err(ResidentError::Limit);
+            }
+            let value = write
+                .value
+                .map_or(MvccValue::Tombstone, |v| MvccValue::Inline(v.to_vec()));
+            let encoded = MvccRecord::installed(owner, 0, None, value)
+                .to_bytes()
+                .map_err(OrderedCommitError::from)?;
+            BTreeObject::check_inline(&self.buffer, write.key, &encoded)?;
+        }
+        let roots = create.iter().filter(|&&new| new).count();
+        self.buffer.check_resident_capacity(writes.len(), roots)?;
+        let mut attempt = Installation {
+            db: self,
+            published: false,
+        };
+        let coordinator = OrderedCommitCoordinator::new(
+            &self.admission,
+            &self.appender,
+            &self.statuses,
+            &self.frontier,
+            &self.intents,
+            &self.undo,
+        );
+        let mut tx = coordinator.begin_write(owner)?;
+        for write in writes {
+            let object = descriptor(write.object);
+            let entry = &self.objects[slot(write.object)?];
+            if entry.get().is_none() {
+                let tree = BTreeObject::create(object, &self.buffer)?;
+                entry
+                    .set(Object {
+                        created: CommitSeq::new(next),
+                        tree,
+                    })
+                    .map_err(|_| ResidentError::Fenced)?;
+            }
+            match write.value {
+                Some(value) => tx.stage_ordered_put(object, write.key.to_vec(), value.to_vec()),
+                None => tx.stage_ordered_delete(object, write.key.to_vec()),
+            }
+            .map_err(OrderedCommitError::from)?;
+        }
+        let trees: Vec<_> = self
+            .objects
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|obj| &obj.tree)
+            .collect();
+        let position = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, || {
+            redo::capture(self, &mut versions).map(Some)
+        })?;
+        attempt.published = true;
+        Ok(position)
+    }
+
+    pub fn snapshot(&self) -> ResidentSnapshot<'_> {
+        ResidentSnapshot {
+            db: self,
+            cut: self.frontier.snapshot(),
+        }
+    }
+}
+
+struct Installation<'a> {
+    db: &'a ResidentDatabase,
+    published: bool,
+}
+
+impl Drop for Installation<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.db.admission.require_recovery();
+            self.db.frontier.require_recovery();
+        }
+    }
+}
+
+/// Retains the originating store and one contiguous visibility cut.
+pub struct ResidentSnapshot<'a> {
+    db: &'a ResidentDatabase,
+    cut: CommitSeq,
+}
+
+impl ResidentSnapshot<'_> {
+    pub fn cut(&self) -> CommitSeq {
+        self.cut
+    }
+
+    fn object(&self, id: StorageObjectId) -> Result<Option<&Object>, ResidentError> {
+        self.db
+            .admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        Ok(self.db.objects[slot(id)?]
+            .get()
+            .filter(|obj| obj.created <= self.cut))
+    }
+
+    fn reader(&self) -> OrderedMvccReader<'_> {
+        OrderedMvccReader::new(&self.db.admission, &self.db.statuses, &self.db.undo)
+    }
+
+    pub fn created_at(&self, id: StorageObjectId) -> Result<Option<CommitSeq>, ResidentError> {
+        Ok(self.object(id)?.map(|obj| obj.created))
+    }
+
+    pub fn lookup(&self, id: StorageObjectId, key: &[u8]) -> Result<MvccLookup, ResidentError> {
+        let Some(Object { tree, .. }) = self.object(id)? else {
+            return Ok(MvccLookup::NotFound);
+        };
+        Ok(self
+            .reader()
+            .lookup(tree, &self.db.buffer, key, None, self.cut)?)
+    }
+
+    pub fn range(
+        &self,
+        id: StorageObjectId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<OrderedKeyValueBatch, ResidentError> {
+        let Some(Object { tree, .. }) = self.object(id)? else {
+            return Ok(Vec::new());
+        };
+        let reader = self.reader();
+        let mut cursor = reader.range_cursor(tree, start, end, None, self.cut);
+        let mut rows = Vec::new();
+        while !cursor.is_done() {
+            rows.extend(cursor.next_batch(&reader, tree, &self.db.buffer, 64)?);
+        }
+        Ok(rows)
+    }
+}

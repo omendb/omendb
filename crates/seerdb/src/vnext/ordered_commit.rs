@@ -123,6 +123,16 @@ impl<'a> OrderedCommitCoordinator<'a> {
         buffer: &BufferPool,
         trees: &[&BTreeObject],
     ) -> Result<CommitPosition, OrderedCommitError> {
+        self.commit_with_images(transaction, buffer, trees, || Ok(None))
+    }
+
+    pub(super) fn commit_with_images(
+        &self,
+        transaction: &mut Transaction,
+        buffer: &BufferPool,
+        trees: &[&BTreeObject],
+        capture: impl FnOnce() -> Result<Option<Vec<u8>>, OrderedCommitError>,
+    ) -> Result<CommitPosition, OrderedCommitError> {
         self.ensure_open()?;
         let _runtime_admission = self.runtime_admission.admit_commit()?;
         if transaction.phase() != TransactionPhase::Active {
@@ -189,7 +199,11 @@ impl<'a> OrderedCommitCoordinator<'a> {
             }
         }
 
-        let ticket = match self.appender.append_validated(responsibility.transaction) {
+        let images = if resident.is_some() { capture()? } else { None };
+        let ticket = match self
+            .appender
+            .append_decision(responsibility.transaction, images)
+        {
             Ok(ticket) => ticket,
             Err(error) => {
                 if responsibility.transaction.phase() != TransactionPhase::RecoveryRequired {

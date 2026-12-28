@@ -18,6 +18,14 @@ impl BTreeObject {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), BTreeError> {
+        Self::check_inline(buffer, key, value)
+    }
+
+    pub(crate) fn check_inline(
+        buffer: &BufferPool,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), BTreeError> {
         if key.len() > u16::MAX as usize || value.len() > u16::MAX as usize {
             return Err(BTreeError::EntryTooLarge);
         }

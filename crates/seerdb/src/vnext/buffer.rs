@@ -44,6 +44,8 @@ pub enum PageIoOperation {
 pub enum BufferError {
     #[error("resident-only pool has no backing device")]
     NoBackingDevice,
+    #[error("page {0:?} changed during exclusive capture")]
+    BusyPage(PageKey),
     #[error("resident installation is already in progress")]
     ResidentWriterBusy,
     #[error("resident installation was interrupted")]
@@ -243,6 +245,15 @@ impl BufferPool {
             std::sync::TryLockError::WouldBlock => BufferError::ResidentWriterBusy,
             std::sync::TryLockError::Poisoned(_) => BufferError::ResidentWriterPoisoned,
         })?;
+        self.check_resident_capacity(effects, 0)?;
+        Ok(Some(guard))
+    }
+
+    pub(super) fn check_resident_capacity(
+        &self,
+        effects: usize,
+        roots: usize,
+    ) -> Result<(), BufferError> {
         // With minimum fanout two there are at most log2(capacity) + 1
         // levels. Allow one sibling per level and one new root per effect.
         let per_effect = self.frames.len().ilog2() as usize + 2;
@@ -251,10 +262,10 @@ impl BufferPool {
             .iter()
             .filter(|slot| slot.meta.state() == FrameState::Free)
             .count();
-        if effects > free / per_effect {
+        if roots > free || effects > (free - roots) / per_effect {
             return Err(BufferError::NoVictim);
         }
-        Ok(Some(guard))
+        Ok(())
     }
 
     /// Return the configured logical page size.
@@ -804,6 +815,14 @@ impl PageGuard<'_> {
     #[must_use]
     pub const fn frame_ref(&self) -> FrameRef {
         self.reference
+    }
+
+    /// Resident WAL capture runs under the exclusive installer grant. Frame
+    /// versions compare only within this open, never across restart or reuse.
+    pub(super) fn stable_version(&self) -> Result<super::FrameVersion, BufferError> {
+        self.pin
+            .optimistic_version()
+            .ok_or(BufferError::BusyPage(self.key))
     }
 
     /// Acquire a shared frame-local byte latch.

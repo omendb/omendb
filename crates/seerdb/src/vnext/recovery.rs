@@ -49,6 +49,8 @@ impl RecoveredTransaction {
 /// Fail-closed recovery validation error.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
 pub enum RecoveryError {
+    #[error("physical resident WAL requires resident recovery")]
+    PhysicalRecord,
     #[error("log record LSN {actual:?} does not advance beyond {previous:?}")]
     NonMonotonicLsn { previous: Lsn, actual: Lsn },
     #[error("transaction ID zero is reserved")]
@@ -106,6 +108,7 @@ impl RecoveryAssembler {
     ) -> Result<Option<RecoveredTransaction>, RecoveryError> {
         self.advance_lsn(end_lsn)?;
         match record {
+            LogRecord::Resident { .. } => Err(RecoveryError::PhysicalRecord),
             LogRecord::Mutation(mutation) => {
                 let txn = mutation.txn_id();
                 if txn.get() == 0 {
