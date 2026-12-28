@@ -41,6 +41,22 @@ struct UndoFrame {
     length: usize,
 }
 
+/// Fixed-format callers may impose a tighter recovery envelope than the
+/// generic undo codec. Include the largest possible unreferenced final batch.
+#[derive(Clone, Copy)]
+pub(super) struct UndoLimits {
+    pub records: usize,
+    pub payload: usize,
+}
+
+impl UndoLimits {
+    pub const fn bytes(self) -> u64 {
+        (UNDO_HEADER_BYTES
+            + self.records * (FRAME_HEADER_SIZE + self.payload + FRAME_CHECKSUM_SIZE))
+            as u64
+    }
+}
+
 struct UndoState {
     file: File,
     index: Vec<UndoFrame>,
@@ -117,6 +133,14 @@ impl UndoStore {
     /// synchronized before returning; scanning retains only one frame's payload
     /// at a time plus the version-offset index.
     pub fn open(store: &StoreDirectory, sync_class: SyncClass) -> Result<Self, UndoStoreError> {
+        Self::open_bounded(store, sync_class, None)
+    }
+
+    pub(super) fn open_bounded(
+        store: &StoreDirectory,
+        sync_class: SyncClass,
+        limits: Option<UndoLimits>,
+    ) -> Result<Self, UndoStoreError> {
         let lease = store.claim(StoreComponent::Undo)?;
         let incarnation = lease.incarnation();
         let path = lease.undo_path();
@@ -151,7 +175,7 @@ impl UndoStore {
             .into());
         }
 
-        let (index, end_offset) = scan_and_repair(&mut file, sync_class)?;
+        let (index, end_offset) = scan_and_repair(&mut file, sync_class, limits)?;
         sync_file_all(&file, sync_class).map_err(open_error)?;
         file.seek(SeekFrom::Start(end_offset)).map_err(open_error)?;
         let durable = u64::try_from(index.len()).map_err(|_| UndoStoreError::VersionIdExhausted)?;
@@ -168,6 +192,25 @@ impl UndoStore {
             fenced: AtomicBool::new(false),
             _lease: lease,
         })
+    }
+
+    pub(super) fn reserve_resident(&self, limits: UndoLimits) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("undo state poisoned"))?;
+        let additional = limits
+            .records
+            .checked_sub(state.index.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        state
+            .index
+            .try_reserve_exact(additional)
+            .map_err(io::Error::other)?;
+        if !crate::space::reserve_file(&state.file, limits.bytes())? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(())
     }
 
     /// Store incarnation bound to this handle.
@@ -429,14 +472,21 @@ fn encode_frame(id: VersionId, payload: &[u8]) -> Result<Vec<u8>, UndoStoreError
 fn scan_and_repair(
     file: &mut File,
     sync_class: SyncClass,
+    limits: Option<UndoLimits>,
 ) -> Result<(Vec<UndoFrame>, u64), UndoStoreError> {
     let length = file.metadata().map_err(open_error)?.len();
+    if limits.is_some_and(|limit| length > limit.bytes()) {
+        return Err(UndoStoreError::Corruption("undo file exceeds format bound"));
+    }
     let mut index = Vec::new();
     let mut offset = UNDO_HEADER_BYTES as u64;
     let mut header = [0u8; FRAME_HEADER_SIZE];
     file.seek(SeekFrom::Start(offset)).map_err(open_error)?;
 
     while offset < length {
+        if limits.is_some_and(|limit| index.len() >= limit.records) {
+            return Err(UndoStoreError::Corruption("too many undo frames"));
+        }
         let remaining = length - offset;
         if remaining < FRAME_HEADER_SIZE as u64 {
             return repair_tail(file, index, offset, sync_class);
@@ -457,7 +507,9 @@ fn scan_and_repair(
         let payload_len = read_u32(&header, 16)
             .ok_or(UndoStoreError::Corruption("missing payload length"))?
             as usize;
-        if payload_len > MAX_UNDO_RECORD_BYTES {
+        if payload_len > MAX_UNDO_RECORD_BYTES
+            || limits.is_some_and(|limit| payload_len > limit.payload)
+        {
             return Err(UndoStoreError::Corruption(
                 "retained undo payload exceeds the size bound",
             ));

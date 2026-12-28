@@ -118,6 +118,21 @@ impl SegmentedFileLogDevice {
     /// foreign incarnations fail closed, and a successful open does not report a
     /// durable frontier.
     pub fn open(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
+        Self::open_segments(store, config, false)
+    }
+
+    pub(super) fn open_resident(
+        store: &StoreDirectory,
+        config: SegmentedLogConfig,
+    ) -> io::Result<Self> {
+        Self::open_segments(store, config, true)
+    }
+
+    fn open_segments(
+        store: &StoreDirectory,
+        config: SegmentedLogConfig,
+        resident: bool,
+    ) -> io::Result<Self> {
         validate_config(config)?;
         let lease = store.claim(StoreComponent::Wal).map_err(store_io)?;
         let incarnation = lease.incarnation();
@@ -128,7 +143,7 @@ impl SegmentedFileLogDevice {
                 "WAL directory is missing",
             ));
         }
-        let segments = list_segments(&directory)?;
+        let segments = list_segments(&directory, resident)?;
         if segments.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -210,7 +225,7 @@ impl SegmentedFileLogDevice {
     /// synchronize the recovered prefix before publishing its durable frontier.
     pub fn recover_records(&self) -> io::Result<Vec<(Lsn, LogRecord)>> {
         let directory = self._lease.wal_directory();
-        let segments = list_segments(&directory)?;
+        let segments = list_segments(&directory, false)?;
         validate_segment_sequence(&segments)?;
         let mut output = Vec::new();
         for segment in segments {
@@ -236,13 +251,36 @@ impl SegmentedFileLogDevice {
         Ok(output)
     }
 
+    /// Reserve the rest of segment zero (or only an interrupted outcome)
+    /// without extending the valid record prefix.
+    pub(super) fn reserve_resident(&self, append: Option<u64>) -> io::Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("segmented WAL state poisoned"))?;
+        let end = match append {
+            None => self.config.segment_bytes,
+            Some(bytes) => state
+                .offset
+                .checked_add(bytes)
+                .ok_or(io::ErrorKind::StorageFull)?,
+        };
+        if state.segment != 0 || end > self.config.segment_bytes {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if !crate::space::reserve_file(&state.file, end)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(())
+    }
+
     /// Resident replay retains one bounded byte buffer, not a decoded
     /// installation and outcome for every transaction in the segment.
     pub(super) fn resident_records(
         &self,
     ) -> io::Result<impl Iterator<Item = io::Result<(Lsn, LogRecord)>>> {
         let directory = self._lease.wal_directory();
-        if list_segments(&directory)? != [0] {
+        if list_segments(&directory, true)? != [0] {
             return Err(corrupt("expected only resident segment zero"));
         }
         let path = segment_path(&directory, 0);
@@ -503,8 +541,12 @@ fn read_segment(path: &Path, segment_bytes: u64) -> io::Result<Vec<u8>> {
     }
     let capacity =
         usize::try_from(length).map_err(|_| corrupt("WAL segment does not fit address space"))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.read_to_end(&mut bytes)?;
+    // Never grow the recovery buffer beyond the checked segment length.
+    let mut bytes = vec![0; capacity];
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(corrupt("WAL segment grew during recovery"));
+    }
     Ok(bytes)
 }
 
@@ -532,7 +574,7 @@ fn segment_path(directory: &Path, segment: u64) -> PathBuf {
     directory.join(format!("{SEGMENT_PREFIX}{segment:08x}{SEGMENT_SUFFIX}"))
 }
 
-fn list_segments(directory: &Path) -> io::Result<Vec<u64>> {
+fn list_segments(directory: &Path, resident: bool) -> io::Result<Vec<u64>> {
     let mut segments = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -552,6 +594,9 @@ fn list_segments(directory: &Path) -> io::Result<Vec<u64>> {
         }
         let segment =
             u64::from_str_radix(encoded, 16).map_err(|_| corrupt("malformed WAL segment ID"))?;
+        if resident && (segment != 0 || !segments.is_empty()) {
+            return Err(corrupt("expected only resident segment zero"));
+        }
         segments.push(segment);
     }
     segments.sort_unstable();

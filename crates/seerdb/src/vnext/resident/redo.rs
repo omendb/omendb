@@ -9,11 +9,16 @@ use std::collections::BTreeMap;
 // Fixed format: authoritative v4 inline trees, 512-byte pages, no reuse.
 // Even the largest legal history fits segment zero; rotation is not recovery.
 const FORMAT: &[u8] = b"RDB3";
-const MAX_PAIR: u64 = 64 + 36 + OBJECTS as u64 * 32 + FRAMES as u64 * (16 + PAGE_BYTES as u64);
-const _: () = assert!(
-    (MAX_INSTALLS + 1) * MAX_PAIR + (crate::vnext::segment_log::WAL_HEADER_BYTES as u64)
-        < CONFIG.segment_bytes
-);
+// The empty base has an owner, format and store ID. A full installation
+// also names an undo watermark, directory count and every page. Commit,
+// cancellation and recovery sealing use the same fixed-width outcome.
+const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
+const BASE: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
+pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
+pub(super) const INSTALL: u64 =
+    BASE + 16 + OBJECTS as u64 * 32 + FRAMES as u64 * (16 + PAGE_BYTES as u64);
+pub(super) const WAL_BYTES: u64 =
+    crate::vnext::segment_log::WAL_HEADER_BYTES as u64 + BASE + MAX_INSTALLS * (INSTALL + OUTCOME);
 
 fn header(store: StoreIncarnation) -> Vec<u8> {
     [FORMAT, store.as_bytes()].concat()
@@ -145,6 +150,16 @@ impl Replay {
                 state.cut = csn;
             }
             end = outcome_lsn;
+        }
+        // Only one installer could have appended undo beyond the last
+        // complete installation. At exhaustion even that is impossible.
+        let spare = if state.last_owner < MAX_INSTALLS && state.seal.is_none() {
+            MAX_WRITES as u64
+        } else {
+            0
+        };
+        if undo.durable_version().map_or(0, VersionId::get) > state.undo + spare {
+            return Err(Invalid("unexpected resident undo tail"));
         }
         wal.sync_through(end)?;
         Ok(state)

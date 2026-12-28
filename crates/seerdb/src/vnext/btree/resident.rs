@@ -74,7 +74,15 @@ impl BTreeObject {
         let mut seen = HashSet::new();
         // In-order children carry their inclusive low keys down each level.
         let mut level: Vec<(PageId, Option<Vec<u8>>)> = vec![(self.root(), None)];
+        let mut depth = 0;
         while !level.is_empty() {
+            depth += 1;
+            if depth > buffer.resident_level_limit() || level.len() > bound.get() as usize {
+                return Err(BTreeError::Corruption {
+                    page: self.root(),
+                    reason: "resident tree exceeds allocation bound",
+                });
+            }
             let mut children = Vec::new();
             let mut leaf_level = None;
             for (i, (id, low)) in level.iter().enumerate() {
@@ -111,6 +119,10 @@ impl BTreeObject {
                 if let Some(first) = page.leftmost_child() {
                     children.push((first, low.clone()));
                     for entry in page.internal_entries_owned().map_err(|e| bad(e.0))? {
+                        if !super::page_v4::fits_resident_separator(buffer.page_size(), &entry.key)
+                        {
+                            return Err(bad("separator exceeds resident split bound"));
+                        }
                         check(&entry.key)?;
                         children.push((entry.child, Some(entry.key)));
                     }

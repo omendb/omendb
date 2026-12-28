@@ -249,14 +249,18 @@ impl BufferPool {
         Ok(Some(guard))
     }
 
+    // Minimum fanout two requires at least 2^(levels-1) leaf frames.
+    pub(super) fn resident_level_limit(&self) -> usize {
+        self.frames.len().ilog2() as usize + 1
+    }
+
     pub(super) fn check_resident_capacity(
         &self,
         effects: usize,
         roots: usize,
     ) -> Result<(), BufferError> {
-        // With minimum fanout two there are at most log2(capacity) + 1
-        // levels. Allow one sibling per level and one new root per effect.
-        let per_effect = self.frames.len().ilog2() as usize + 2;
+        // Allow one sibling per level and one new root per effect.
+        let per_effect = self.resident_level_limit() + 1;
         let free = self
             .frames
             .iter()

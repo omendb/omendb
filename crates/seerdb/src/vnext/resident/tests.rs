@@ -123,6 +123,11 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         synced: mpsc::Sender<()>,
         resume: Mutex<mpsc::Receiver<()>>,
     }
+    impl ResidentLog for Pause {
+        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+            self.wal.reserve(append)
+        }
+    }
     impl LogDevice for Pause {
         fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
             self.wal.append(bytes)
@@ -285,6 +290,113 @@ fn one_live_status_covers_the_entire_installation_budget() {
 }
 
 #[test]
+fn storage_refusal_precedes_creation_history_and_owner_assignment() {
+    struct RefuseOnce {
+        wal: SegmentedFileLogDevice,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ResidentLog for RefuseOnce {
+        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+            assert_eq!(append, None);
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.wal.reserve(append)
+        }
+    }
+    impl LogDevice for RefuseOnce {
+        fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
+            self.wal.append(bytes)
+        }
+        fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
+            self.wal.sync_through(lsn)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+    drop(db);
+    let store = reacquire(dir.path());
+    let wal = SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap();
+    let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
+    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let device = Arc::new(RefuseOnce {
+        wal,
+        calls: Default::default(),
+    });
+    let db = ResidentDatabase::assemble(undo, device.clone(), replay).unwrap();
+    let writes = [put(ROWS, b"r", b"new"), put(INDEX, b"new", b"r")];
+    let lengths = || {
+        ["wal/wal-00000000.seg", crate::vnext::store::UNDO_FILE_NAME]
+            .map(|name| fs::metadata(dir.path().join(name)).unwrap().len())
+    };
+    let before = lengths();
+    let old = db.snapshot();
+    assert!(
+        matches!(db.commit(&writes), Err(ResidentError::Io(err)) if err.kind() == io::ErrorKind::StorageFull)
+    );
+    assert_eq!(lengths(), before);
+    assert!(db.objects[slot(INDEX).unwrap()].get().is_none());
+    assert_eq!(db.statuses.status(TxnId::new(2)).unwrap(), None);
+    assert_eq!(db.snapshot().cut(), old.cut());
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
+    db.commit(&[put(ROWS, b"x", b"ok")]).unwrap();
+    assert_eq!(device.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        old.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    drop(db);
+    drop(device);
+    drop(store);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().created_at(INDEX).unwrap(),
+        Some(CommitSeq::new(2))
+    );
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"new".to_vec())
+    );
+}
+
+#[test]
+fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    let mut inserted = 0u32;
+    loop {
+        let keys: Vec<_> = (inserted..inserted + MAX_WRITES as u32)
+            .map(u32::to_be_bytes)
+            .collect();
+        let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 55])).collect();
+        let before = db.snapshot();
+        match db.commit(&writes) {
+            Ok(_) => inserted += MAX_WRITES as u32,
+            Err(ResidentError::Buffer(BufferError::NoVictim)) => {
+                assert_eq!(before.cut(), db.snapshot().cut());
+                assert_eq!(
+                    db.snapshot().lookup(ROWS, &keys[0]).unwrap(),
+                    MvccLookup::NotFound
+                );
+                break;
+            }
+            other => panic!("unexpected admission result {other:?}"),
+        }
+    }
+    let last = db
+        .commit(&[put(ROWS, &inserted.to_be_bytes(), b"last")])
+        .unwrap();
+    assert_eq!(last.csn.get(), inserted as u64 / MAX_WRITES as u64 + 1);
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().range(ROWS, &[], &[255]).unwrap().len(),
+        inserted as usize + 1
+    );
+}
+
+#[test]
 fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
@@ -303,6 +415,11 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     struct CancelAfterInstall {
         wal: Arc<SegmentedFileLogDevice>,
         cancel: Arc<AtomicBool>,
+    }
+    impl ResidentLog for CancelAfterInstall {
+        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+            self.wal.reserve(append)
+        }
     }
     impl LogDevice for CancelAfterInstall {
         fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
@@ -404,6 +521,11 @@ struct CrashWal {
     point: String,
 }
 
+impl ResidentLog for CrashWal {
+    fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+        self.inner.reserve(append)
+    }
+}
 impl LogDevice for CrashWal {
     fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
         match self.point.as_str() {
@@ -532,6 +654,40 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             );
         }
     }
+}
+
+#[test]
+fn last_installation_can_abort_and_seal_after_process_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    for n in 2..MAX_INSTALLS {
+        db.commit(&[put(ROWS, b"filler", &[n as u8])]).unwrap();
+    }
+    drop(db);
+    crash(dir.path(), "installed");
+    crash(dir.path(), "seal");
+    let path = dir.path().join("wal/wal-00000000.seg");
+    let torn = fs::metadata(&path).unwrap().len();
+    let db = reopen(dir.path()).unwrap();
+    let sealed = fs::metadata(&path).unwrap().len();
+    assert_eq!(sealed - torn, redo::OUTCOME / 2);
+    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS - 1);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    assert!(matches!(
+        db.commit(&[put(ROWS, b"r", b"x")]),
+        Err(ResidentError::Limit)
+    ));
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(fs::metadata(path).unwrap().len(), sealed);
+    assert_eq!(
+        db.snapshot().range(INDEX, &[], b"z").unwrap(),
+        vec![(b"old".to_vec(), b"r".to_vec())]
+    );
 }
 
 #[test]
@@ -678,6 +834,50 @@ fn replay_rejects_a_checksummed_page_that_revives_a_retired_owner() {
         }))
     ));
     assert_eq!(fs::read(path).unwrap(), edited);
+}
+
+#[test]
+fn recovery_does_not_trim_more_than_one_installers_history() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(ResidentDatabase::create(dir.path()).unwrap());
+    let store = reacquire(dir.path());
+    let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
+    let record = MvccRecord::installed(TxnId::new(1), 0, None, MvccValue::Tombstone);
+    for _ in 0..=MAX_WRITES {
+        undo.append(&record).unwrap();
+    }
+    drop(undo);
+    drop(store);
+    let path = dir.path().join(crate::vnext::store::UNDO_FILE_NAME);
+    let len = fs::metadata(&path).unwrap().len();
+    assert!(matches!(
+        reopen(dir.path()),
+        Err(ResidentError::Invalid("unexpected resident undo tail"))
+    ));
+    assert_eq!(fs::metadata(path).unwrap().len(), len);
+}
+
+#[test]
+fn oversized_recovery_inputs_are_rejected_before_tail_repair() {
+    for (file, limit) in [
+        ("wal/wal-00000000.seg", redo::WAL_BYTES),
+        (crate::vnext::store::UNDO_FILE_NAME, UNDO.bytes()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        drop(ResidentDatabase::create(dir.path()).unwrap());
+        let path = dir.path().join(file);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+        assert!(matches!(
+            reopen(dir.path()),
+            Err(ResidentError::Io(_)) | Err(ResidentError::Undo(UndoStoreError::Corruption(_)))
+        ));
+        assert_eq!(fs::metadata(path).unwrap().len(), limit + 1);
+    }
 }
 
 #[test]

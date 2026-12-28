@@ -658,7 +658,11 @@ where
 pub(super) fn fits_resident_split(page_size: usize, entry: &LeafEntryOwned) -> bool {
     let limit = page_size.saturating_sub(HEADER_SIZE) / 4;
     leaf_entry_cost(entry).is_ok_and(|cost| cost <= limit)
-        && SLOT_SIZE + entry.key.len() + 8 <= limit
+        && fits_resident_separator(page_size, &entry.key)
+}
+
+pub(super) fn fits_resident_separator(page_size: usize, key: &[u8]) -> bool {
+    SLOT_SIZE + key.len() + 8 <= page_size.saturating_sub(HEADER_SIZE) / 4
 }
 
 fn leaf_entry_cost(entry: &LeafEntryOwned) -> Result<usize, PageError> {

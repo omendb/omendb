@@ -21,8 +21,14 @@ const PAGE_BYTES: usize = 512;
 const OBJECTS: usize = 32;
 const MAX_WRITES: usize = 32;
 const MAX_INSTALLS: u64 = 128;
+// At most one before-image per input effect. Even a failed installation
+// owns its slot until recovery trims any unreferenced tail.
+const UNDO: undo_store::UndoLimits = undo_store::UndoLimits {
+    records: MAX_INSTALLS as usize * MAX_WRITES,
+    payload: PAGE_BYTES / 4,
+};
 const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
-    segment_bytes: 64 * 1024 * 1024,
+    segment_bytes: redo::WAL_BYTES,
     sync_class: SyncClass::KernelBarrier,
 };
 
@@ -78,7 +84,40 @@ struct Object {
 type Directory = [OnceLock<Object>; OBJECTS];
 type Versions = HashMap<PageKey, FrameVersion>;
 
+trait ResidentLog: LogDevice {
+    fn reserve(&self, append: Option<u64>) -> io::Result<()>;
+}
+
+impl ResidentLog for SegmentedFileLogDevice {
+    fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+        self.reserve_resident(append)
+    }
+}
+
+// Reserve the fixed lifetime envelope once per writable handle. A failed
+// second reservation must not repeat the first physical allocation on retry.
+enum Reservation {
+    Wal(Arc<dyn ResidentLog>),
+    Undo,
+    Ready,
+}
+
+impl Reservation {
+    fn ensure(&mut self, undo: &UndoStore) -> io::Result<()> {
+        if let Self::Wal(wal) = self {
+            wal.reserve(None)?;
+            *self = Self::Undo;
+        }
+        if matches!(self, Self::Undo) {
+            undo.reserve_resident(UNDO)?;
+            *self = Self::Ready;
+        }
+        Ok(())
+    }
+}
+
 struct Writer {
+    reservation: Reservation,
     last_owner: u64,
     versions: Versions,
     // Preallocated before admission. With one writer, final changed pages
@@ -124,26 +163,27 @@ impl ResidentDatabase {
 
     pub fn open(path: &Path) -> Result<Self, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG)?);
-        let undo = UndoStore::open(&store, CONFIG.sync_class)?;
+        let wal = Arc::new(SegmentedFileLogDevice::open_resident(&store, CONFIG)?);
+        let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO))?;
         let recovered = redo::Replay::read(&wal, &undo)?;
         Self::assemble(undo, wal, recovered)
     }
 
     fn assemble(
         mut undo: UndoStore,
-        wal: Arc<dyn LogDevice>,
+        wal: Arc<dyn ResidentLog>,
         mut replay: redo::Replay,
     ) -> Result<Self, ResidentError> {
         let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
         let objects = std::array::from_fn(|_| OnceLock::new());
-        let mut versions = HashMap::new();
+        let mut versions = HashMap::with_capacity(FRAMES);
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
         let last_owner = replay.last_owner;
         let seal = replay.seal.take();
         let retained = replay.install(&buffer, &objects, &mut versions)?;
         if let Some(outcome) = seal {
+            wal.reserve(Some(redo::OUTCOME))?;
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
         undo.trim_resident_tail(retained)?;
@@ -151,6 +191,7 @@ impl ResidentDatabase {
             buffer,
             objects,
             writer: Mutex::new(Writer {
+                reservation: Reservation::Wal(wal.clone()),
                 last_owner,
                 versions,
                 changed: Vec::with_capacity(FRAMES),
@@ -247,6 +288,7 @@ impl ResidentDatabase {
         }
         let roots = create.iter().filter(|&&new| new).count();
         self.buffer.check_resident_capacity(writes.len(), roots)?;
+        writer.reservation.ensure(&self.undo)?;
         let mut attempt = Installation {
             db: self,
             resolved: false,

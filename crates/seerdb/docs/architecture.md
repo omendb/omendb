@@ -36,8 +36,20 @@ can split pages or copy records to undo, it resolves changed heads and
 object creators to a commit sequence or a terminal abort. Retirement waits
 for readers holding raw copies, not for snapshots. Replay resolves each
 installation in turn and starts with no live statuses. It still reads the
-bounded WAL segment into memory. The format bounds the entire
-history to one WAL segment: 128 installations including aborts, one
-writer, 32 objects, up to 32 inline writes per decision and 512 resident
-512-byte pages. Split reservations can refuse writes earlier. There is no
-checkpoint rotation, durable page eviction or power-loss qualification.
+bounded WAL segment into memory.
+
+RDB3 allows one writer, 128 installations including aborts, 32 objects,
+32 inline writes per installation and 512 resident 512-byte pages. A
+write reserves new object roots plus one sibling per level (at most ten)
+and a new root per effect. A smaller batch may fit after a refusal.
+
+Before the first installation on each open, the writer asks the filesystem
+to reserve the remaining WAL and undo extents without extending either
+file. The WAL budget covers the empty base and 128 full-directory, all-page
+installations with a commit or abort each. Undo allows one before-image per
+effect, up to 4,096 records. Recovery checks both file bounds and reserves
+space for a missing final abort before appending it. Reservation failure
+before installation leaves the store readable and the write retryable.
+Unsupported filesystems cannot accept writes. This does not guarantee
+space after a crash or qualify device failures, checkpoint rotation or
+durable page eviction.
