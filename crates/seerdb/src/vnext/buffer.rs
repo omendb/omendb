@@ -44,8 +44,6 @@ pub enum PageIoOperation {
 pub enum BufferError {
     #[error("resident-only pool has no backing device")]
     NoBackingDevice,
-    #[error("page {0:?} changed during exclusive capture")]
-    BusyPage(PageKey),
     #[error("resident installation is already in progress")]
     ResidentWriterBusy,
     #[error("resident installation was interrupted")]
@@ -187,7 +185,38 @@ pub struct BufferPool {
 
 enum Backing {
     Device(Arc<dyn PageIo>),
-    Resident(Mutex<()>),
+    Resident {
+        writer: Mutex<()>,
+        spill: Option<Box<Spill>>,
+    },
+}
+
+// A bounded logical allocation grant, independent of cache occupancy.
+// Only the installer creates or writes pages. Reload and trim never change
+// membership or clear an installation's WAL worklist.
+struct Spill {
+    io: Arc<dyn PageIo>,
+    claims: Mutex<()>,
+    pages: Mutex<std::collections::HashMap<PageKey, bool>>,
+}
+
+impl Backing {
+    fn spill(&self) -> Option<&Spill> {
+        match self {
+            Self::Resident { spill, .. } => spill.as_deref(),
+            Self::Device(_) => None,
+        }
+    }
+
+    fn io(&self) -> Result<&dyn PageIo, BufferError> {
+        match self {
+            Self::Device(io) => Ok(io.as_ref()),
+            Self::Resident { .. } => self
+                .spill()
+                .map(|s| s.io.as_ref())
+                .ok_or(BufferError::NoBackingDevice),
+        }
+    }
 }
 
 impl BufferPool {
@@ -204,7 +233,34 @@ impl BufferPool {
     /// by eviction or explicit flush. Create empty trees before use, then
     /// mutate them exclusively through the ordered commit coordinator.
     pub fn resident(frame_count: usize, page_size: usize) -> Result<Self, BufferError> {
-        Self::build(frame_count, page_size, Backing::Resident(Mutex::new(())))
+        Self::build(
+            frame_count,
+            page_size,
+            Backing::Resident {
+                writer: Mutex::new(()),
+                spill: None,
+            },
+        )
+    }
+
+    pub(super) fn spillable(
+        frame_count: usize,
+        page_size: usize,
+        io: Arc<dyn PageIo>,
+    ) -> Result<Self, BufferError> {
+        let spill = Spill {
+            io,
+            claims: Mutex::new(()),
+            pages: Mutex::new(std::collections::HashMap::with_capacity(frame_count)),
+        };
+        Self::build(
+            frame_count,
+            page_size,
+            Backing::Resident {
+                writer: Mutex::new(()),
+                spill: Some(Box::new(spill)),
+            },
+        )
     }
 
     fn build(frame_count: usize, page_size: usize, backing: Backing) -> Result<Self, BufferError> {
@@ -214,8 +270,13 @@ impl BufferPool {
         if page_size == 0 {
             return Err(BufferError::InvalidPageSize);
         }
+        let initial = if backing.spill().is_some() {
+            0
+        } else {
+            page_size
+        };
         let frames = (0..frame_count)
-            .map(|index| FrameSlot::new(FrameId::new(index), page_size))
+            .map(|index| FrameSlot::new(FrameId::new(index), initial))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Ok(Self {
@@ -229,16 +290,16 @@ impl BufferPool {
     }
 
     pub(super) fn is_resident_only(&self) -> bool {
-        matches!(self.backing, Backing::Resident(_))
+        matches!(self.backing, Backing::Resident { .. })
     }
 
     /// Exclude other installers while checking and consuming the frame grant.
-    /// Readers need no grant: they cannot load or evict resident pages.
+    /// A reload consumes its own logical page's existing grant.
     pub(super) fn admit_resident_install(
         &self,
         effects: usize,
     ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, BufferError> {
-        let Backing::Resident(writer) = &self.backing else {
+        let Backing::Resident { writer, .. } = &self.backing else {
             return Ok(None);
         };
         let guard = writer.try_lock().map_err(|error| match error {
@@ -261,15 +322,130 @@ impl BufferPool {
     ) -> Result<(), BufferError> {
         // Allow one sibling per level and one new root per effect.
         let per_effect = self.resident_level_limit() + 1;
-        let free = self
-            .frames
-            .iter()
-            .filter(|slot| slot.meta.state() == FrameState::Free)
-            .count();
+        let free = if let Some(spill) = self.backing.spill() {
+            self.frames.len()
+                - spill
+                    .pages
+                    .lock()
+                    .map_err(|_| BufferError::ResidentWriterPoisoned)?
+                    .len()
+        } else {
+            self.frames
+                .iter()
+                .filter(|slot| slot.meta.state() == FrameState::Free)
+                .count()
+        };
         if roots > free || effects > (free - roots) / per_effect {
             return Err(BufferError::NoVictim);
         }
         Ok(())
+    }
+
+    fn track_change(&self, key: PageKey) -> Result<(), BufferError> {
+        if let Some(spill) = self.backing.spill() {
+            spill
+                .pages
+                .lock()
+                .map_err(|_| BufferError::ResidentWriterPoisoned)?
+                .insert(key, true);
+        }
+        Ok(())
+    }
+
+    // Called only by the exclusive installer. Reset after folding the
+    // previous outcome, since replay already performs that exact rewrite.
+    pub(super) fn begin_capture(&self) -> Result<(), BufferError> {
+        let spill = self.backing.spill().ok_or(BufferError::NoBackingDevice)?;
+        for changed in spill
+            .pages
+            .lock()
+            .map_err(|_| BufferError::ResidentWriterPoisoned)?
+            .values_mut()
+        {
+            *changed = false;
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture_keys(&self, keys: &mut Vec<PageKey>) -> Result<(), BufferError> {
+        let spill = self.backing.spill().ok_or(BufferError::NoBackingDevice)?;
+        let pages = spill
+            .pages
+            .lock()
+            .map_err(|_| BufferError::ResidentWriterPoisoned)?;
+        debug_assert!(keys.is_empty());
+        keys.extend(
+            pages
+                .iter()
+                .filter_map(|(&key, &changed)| changed.then_some(key)),
+        );
+        keys.sort_unstable();
+        Ok(())
+    }
+
+    /// Release unpinned payloads without revoking the logical frame grant.
+    /// Dirty writeback retains exclusive ownership through detach.
+    pub(super) fn trim(&self) -> Result<usize, BufferError> {
+        self.backing.spill().ok_or(BufferError::NoBackingDevice)?;
+        let mut released = 0;
+        for slot in &self.frames {
+            if slot.meta.state() != FrameState::Resident {
+                continue;
+            }
+            self.metrics
+                .eviction_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            released += usize::from(self.try_evict(slot)?);
+        }
+        Ok(released)
+    }
+
+    fn try_evict(&self, slot: &FrameSlot) -> Result<bool, BufferError> {
+        let result = if slot.meta.is_dirty() {
+            self.writeback(slot, WritebackTarget::Evicting)
+        } else {
+            slot.meta
+                .try_begin_evict()
+                .map_err(|source| self.frame_transition(slot.id, source))
+        };
+        match result {
+            Ok(()) => {}
+            Err(BufferError::FrameTransition {
+                source:
+                    FrameTransitionError::Pinned
+                    | FrameTransitionError::Dirty
+                    | FrameTransitionError::Clean
+                    | FrameTransitionError::WrongState { .. },
+                ..
+            }) => {
+                self.metrics
+                    .eviction_refusals
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+        let spill = self.backing.spill();
+        let _claim = spill
+            .map(|s| s.claims.lock())
+            .transpose()
+            .map_err(|_| BufferError::ResidentWriterPoisoned)?;
+        if let Err(error) = self.detach_evicted(slot) {
+            let _ = slot.meta.abort_evict();
+            return Err(error);
+        }
+        if spill.is_some() {
+            *slot.bytes.write().map_err(|_| BufferError::Poisoned {
+                frame: slot.id,
+                component: "bytes",
+            })? = Box::default();
+        }
+        slot.meta
+            .finish_evict()
+            .map_err(|e| self.frame_transition(slot.id, e))?;
+        self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+
+        Ok(true)
     }
 
     /// Return the configured logical page size.
@@ -362,6 +538,7 @@ impl BufferPool {
             .reserve_page(key)?
             .ok_or(BufferError::PageAlreadyClaimed(key))?;
         self.initialize_slot(loading.slot, key, image)?;
+        self.track_change(key)?;
         let guard = loading.finish(true)?;
         self.metrics.new_pages.fetch_add(1, Ordering::Relaxed);
         Ok(guard)
@@ -433,9 +610,7 @@ impl BufferPool {
     }
 
     fn load_miss(&self, key: PageKey) -> Result<Option<PageGuard<'_>>, BufferError> {
-        let Backing::Device(io) = &self.backing else {
-            return Err(BufferError::NoBackingDevice);
-        };
+        let io = self.backing.io()?;
         let Some(loading) = self.reserve_page(key)? else {
             return Ok(None);
         };
@@ -445,6 +620,9 @@ impl BufferPool {
                 frame: slot.id,
                 component: "bytes",
             })?;
+            if bytes.is_empty() {
+                *bytes = vec![0; self.page_size].into_boxed_slice();
+            }
             io.read_page(key, &mut bytes)
         };
         if let Err(source) = read_result {
@@ -465,6 +643,14 @@ impl BufferPool {
     }
 
     fn reserve_page(&self, key: PageKey) -> Result<Option<ReservedLoad<'_>>, BufferError> {
+        // Claim and publish together so duplicate misses cannot temporarily
+        // consume another page's reserved frame. Never hold this across I/O.
+        let _claim = self
+            .backing
+            .spill()
+            .map(|s| s.claims.lock())
+            .transpose()
+            .map_err(|_| BufferError::ResidentWriterPoisoned)?;
         if self.translation.get(key)?.is_some() {
             return Ok(None);
         }
@@ -523,7 +709,11 @@ impl BufferPool {
                 frame: slot.id,
                 component: "bytes",
             })?;
-            bytes.copy_from_slice(image);
+            if bytes.is_empty() {
+                *bytes = image.into();
+            } else {
+                bytes.copy_from_slice(image);
+            }
         }
         self.set_page_identity(slot, key)
     }
@@ -574,7 +764,9 @@ impl BufferPool {
         match slot.meta.state() {
             FrameState::Writeback | FrameState::Resident => Ok(PinAttempt::Busy),
             FrameState::Loading => Ok(PinAttempt::Loading),
-            FrameState::Free | FrameState::Evicting => Ok(PinAttempt::Stale),
+            // A clean eviction may still back out after rechecking dirty.
+            FrameState::Evicting => Ok(PinAttempt::Busy),
+            FrameState::Free => Ok(PinAttempt::Stale),
         }
     }
 
@@ -598,48 +790,9 @@ impl BufferPool {
                         continue;
                     }
 
-                    if slot.meta.is_dirty() {
-                        match self.writeback(slot, WritebackTarget::Evicting) {
-                            Ok(()) => {}
-                            Err(BufferError::FrameTransition {
-                                source: FrameTransitionError::Pinned,
-                                ..
-                            }) => {
-                                self.metrics
-                                    .eviction_refusals
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            Err(BufferError::FrameTransition {
-                                source: FrameTransitionError::WrongState { .. },
-                                ..
-                            }) => continue,
-                            Err(error) => return Err(error),
-                        }
-                    } else {
-                        match slot.meta.try_begin_evict() {
-                            Ok(()) => {}
-                            Err(
-                                FrameTransitionError::Pinned
-                                | FrameTransitionError::WrongState { .. },
-                            ) => {
-                                self.metrics
-                                    .eviction_refusals
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            Err(source) => return Err(self.frame_transition(slot.id, source)),
-                        }
+                    if !self.try_evict(slot)? {
+                        continue;
                     }
-
-                    if let Err(error) = self.detach_evicted(slot) {
-                        let _ = slot.meta.abort_evict();
-                        return Err(error);
-                    }
-                    slot.meta
-                        .finish_evict()
-                        .map_err(|source| self.frame_transition(slot.id, source))?;
-                    self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
                     match slot.meta.begin_load() {
                         Ok(incarnation) => return Ok((slot, incarnation)),
                         Err(FrameTransitionError::WrongState { .. }) => continue,
@@ -681,9 +834,7 @@ impl BufferPool {
     }
 
     fn writeback(&self, slot: &FrameSlot, target: WritebackTarget) -> Result<(), BufferError> {
-        let Backing::Device(io) = &self.backing else {
-            return Err(BufferError::NoBackingDevice);
-        };
+        let io = self.backing.io()?;
         self.metrics
             .writeback_attempts
             .fetch_add(1, Ordering::Relaxed);
@@ -821,14 +972,6 @@ impl PageGuard<'_> {
         self.reference
     }
 
-    /// Resident WAL capture runs under the exclusive installer grant. Frame
-    /// versions compare only within this open, never across restart or reuse.
-    pub(super) fn stable_version(&self) -> Result<super::FrameVersion, BufferError> {
-        self.pin
-            .optimistic_version()
-            .ok_or(BufferError::BusyPage(self.key))
-    }
-
     /// Acquire a shared frame-local byte latch.
     pub fn read(&self) -> Result<RwLockReadGuard<'_, Box<[u8]>>, BufferError> {
         self.slot.bytes.read().map_err(|_| BufferError::Poisoned {
@@ -873,6 +1016,7 @@ impl PageGuard<'_> {
                 });
             }
         };
+        self.pool.track_change(self.key)?;
         Ok(PageWriteGuard {
             data,
             _latch: latch,

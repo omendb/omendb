@@ -231,6 +231,7 @@ impl<'a> Group<'a> {
         prepared: Preparation,
     ) -> Result<Installation, ResidentError> {
         let db = self.db;
+        db.buffer.begin_capture()?;
         writer.last_owner += 1;
         let next = writer.last_owner;
         let owner = TxnId::new(next);
@@ -281,6 +282,10 @@ impl<'a> Group<'a> {
             _credit: prepared._slot,
             ticket: None,
         });
+        #[cfg(test)]
+        if let Some(hook) = db.before_capture.get() {
+            hook(&db.buffer);
+        }
         let images = redo::capture(db, writer)?;
         let digest = crc32c::crc32c(&images);
         let frame = LogRecord::ResidentInstall { owner, images }.to_bytes()?;

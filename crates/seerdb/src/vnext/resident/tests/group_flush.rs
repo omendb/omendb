@@ -177,6 +177,8 @@ pub(super) fn run(path: &Path, point: &str) {
         // The first installation is on disk but has no decision. Pin it,
         // including when the next operation is a process exit or abort.
         assert_eq!(db.checkpoint().unwrap().get(), 1);
+        // Force the pending leader off its original frames before folding.
+        assert!(db.trim_cache().unwrap() > 0);
         let follower = scope.spawn(|| {
             if conflict {
                 return Some(db.commit(&[put(ROWS, b"r", b"conflict")]));
@@ -236,6 +238,7 @@ pub(super) fn run(path: &Path, point: &str) {
             if conflict { 2 } else { 4 }
         );
         if point == "success" {
+            assert!(db.trim_cache().unwrap() > 0);
             // Checkpoint closure follows complete WAL, not live visibility.
             assert_eq!(db.checkpoint().unwrap().get(), 3);
             assert_eq!(db.snapshot().cut().get(), 1);
@@ -340,6 +343,52 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
     drop(device);
     drop(db);
     assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 0);
+}
+
+#[test]
+fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(ResidentDatabase::create(dir.path()).unwrap());
+    let (db, device, wait, resume) = paused_store(dir.path(), "writeback");
+    drop(device);
+    let old = db.snapshot();
+    let batch = db
+        .prepare(&[put(ROWS, b"r", b"value")], &AtomicBool::new(false))
+        .unwrap();
+    let reply = db.dispatch(batch, None).unwrap();
+    assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+    resume.send(()).unwrap();
+    assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 2);
+    let (notify, ready) = mpsc::channel();
+    let (release, paused) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let handle = &db;
+        let trim = scope.spawn(move || super::spill::paused_trim(handle, notify, paused));
+        ready.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(db.checkpoint().unwrap().get(), 1);
+        assert_eq!(db.snapshot().cut().get(), 0);
+        resume.send(()).unwrap();
+        assert_eq!(reply.recv_timeout(TIMEOUT).unwrap().unwrap().csn.get(), 1);
+        assert_eq!(db.snapshot().cut().get(), 1);
+        assert!(!trim.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(trim.join().unwrap(), 1);
+    });
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), MvccLookup::NotFound);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"value".to_vec())
+    );
+    db.commit(&[put(ROWS, b"r", b"next")]).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(dir.path())
+            .unwrap()
+            .snapshot()
+            .lookup(ROWS, b"r")
+            .unwrap(),
+        MvccLookup::Found(b"next".to_vec())
+    );
 }
 
 #[test]

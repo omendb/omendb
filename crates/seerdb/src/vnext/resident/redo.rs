@@ -50,21 +50,14 @@ pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, Ordered
             out.extend_from_slice(&field.to_le_bytes());
         }
     }
-    // Both terminal outcomes retain these images. An uncertain append
-    // fences this open before the next caller can use the version cache.
-    for obj in objects() {
-        let id = obj.tree.descriptor().id();
-        for page in 0..obj.tree.metadata().next_page().get() {
-            let key = PageKey::new(id, PageId::new(page));
-            let guard = db.buffer.pin(key)?;
-            let version = guard.stable_version()?;
-            if writer.versions.insert(key, version) != Some(version) {
-                writer.changed.push(key);
-                out.extend_from_slice(&id.get().to_le_bytes());
-                out.extend_from_slice(&page.to_le_bytes());
-                out.extend_from_slice(guard.read()?.as_ref());
-            }
-        }
+    // Work follows logical keys, not the lifetime of a frame. A spill
+    // and reload between installation and capture cannot erase a delta.
+    db.buffer.capture_keys(&mut writer.changed)?;
+    for &key in &writer.changed {
+        let guard = db.buffer.pin(key)?;
+        out.extend_from_slice(&key.object().get().to_le_bytes());
+        out.extend_from_slice(&key.page().get().to_le_bytes());
+        out.extend_from_slice(guard.read()?.as_ref());
     }
     Ok(out)
 }
@@ -280,11 +273,9 @@ impl Replay {
         &self,
         buffer: &BufferPool,
         objects: &Directory,
-        versions: &mut Versions,
     ) -> Result<u64, ResidentError> {
         for (&key, image) in &self.pages {
-            let guard = buffer.create_page(key, &image.bytes)?;
-            versions.insert(key, guard.stable_version()?);
+            buffer.create_page(key, &image.bytes)?;
         }
         for (&id, &(creator, meta)) in &self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;

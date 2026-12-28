@@ -1,17 +1,17 @@
 //! Bounded, single-installer store for qualifying resident physical replay.
 //!
 //! Structural edits survive their installer. The first committed write
-//! publishes each object's logical existence. There is no page writeback,
-//! log recycling, object deletion or user-visible prepared transaction.
+//! publishes each object's logical existence. Live spill is disposable.
+//! There is no log recycling, object deletion or user-visible prepare.
 
 mod group;
 mod redo;
+mod spill;
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use durable_fs::SyncClass;
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -86,7 +86,6 @@ struct Object {
 }
 
 type Directory = [OnceLock<Object>; OBJECTS];
-type Versions = HashMap<PageKey, FrameVersion>;
 
 trait ResidentLog: LogDevice {
     fn segment(&self) -> &SegmentedFileLogDevice;
@@ -145,7 +144,6 @@ struct Writer {
     // A group's first member is already folded into the pages, but an
     // in-flight reader may still hold a copy of its original owner tag.
     folded: Option<TxnId>,
-    versions: Versions,
     // Preallocated before admission. With one writer, final changed pages
     // include every split destination and no move can race list closure.
     changed: Vec<PageKey>,
@@ -171,6 +169,8 @@ pub struct ResidentDatabase {
 }
 
 struct Core {
+    #[cfg(test)]
+    before_capture: OnceLock<fn(&BufferPool)>,
     buffer: BufferPool,
     objects: Directory,
     preparing: Arc<AtomicUsize>,
@@ -194,6 +194,17 @@ impl ResidentDatabase {
         wal.sync_through(wal.append(&base)?)?;
         redo::initialize(&wal)?;
         Self::assemble(undo, wal, redo::Replay::default())
+    }
+
+    /// Spill unpinned pages to disposable storage and release their memory.
+    /// Returns the number evicted. Readers may reload them immediately.
+    /// This neither checkpoints the store nor increases its logical limits.
+    pub fn trim_cache(&self) -> Result<usize, ResidentError> {
+        self.core
+            .admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        Ok(self.core.buffer.trim()?)
     }
 
     /// Publish a physical restart base and return its complete decision
@@ -224,20 +235,22 @@ impl ResidentDatabase {
         wal: Arc<dyn ResidentLog>,
         mut replay: redo::Replay,
     ) -> Result<Self, ResidentError> {
-        let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
+        let spill = Arc::new(spill::Scratch::new(wal.segment()));
+        let buffer = BufferPool::spillable(FRAMES, PAGE_BYTES, spill)?;
         let objects = std::array::from_fn(|_| OnceLock::new());
-        let mut versions = HashMap::with_capacity(FRAMES);
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
         let last_owner = replay.last_owner;
         let seal = replay.seal.take();
-        let retained = replay.install(&buffer, &objects, &mut versions)?;
+        let retained = replay.install(&buffer, &objects)?;
         if let Some(outcome) = seal {
             wal.reserve(Some(redo::OUTCOME))?;
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
         undo.trim_resident_tail(retained)?;
         let core = Arc::new(Core {
+            #[cfg(test)]
+            before_capture: OnceLock::new(),
             buffer,
             objects,
             preparing: Arc::new(AtomicUsize::new(0)),
@@ -246,7 +259,6 @@ impl ResidentDatabase {
                 reservation: Reservation::Wal(wal.clone()),
                 last_owner,
                 folded: None,
-                versions,
                 changed: Vec::with_capacity(FRAMES),
             }),
             copies: RwLock::new(()),
@@ -305,8 +317,6 @@ impl Core {
                 BTreeObject::resolve_resident(key.page(), &page.read()?, owner, commit, prior_cut)?;
             if let Some(bytes) = resolved {
                 page.write()?.copy_from_slice(&bytes);
-                // Replay performs the identical rewrite; it is not a new delta.
-                writer.versions.insert(key, page.stable_version()?);
             }
         }
         for obj in self.objects.iter().filter_map(OnceLock::get) {

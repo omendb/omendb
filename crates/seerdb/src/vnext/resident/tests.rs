@@ -1,5 +1,6 @@
 pub(super) mod checkpoint;
 mod group_flush;
+pub(super) mod spill;
 
 use super::*;
 use std::fs;
@@ -504,6 +505,11 @@ fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
             Ok(_) => inserted += MAX_WRITES as u32,
             Err(ResidentError::Buffer(BufferError::NoVictim)) => {
                 assert_eq!(before.cut(), db.snapshot().cut());
+                assert!(db.trim_cache().unwrap() > 0);
+                assert!(matches!(
+                    db.commit(&writes),
+                    Err(ResidentError::Buffer(BufferError::NoVictim))
+                ));
                 assert_eq!(
                     db.snapshot().lookup(ROWS, &keys[0]).unwrap(),
                     MvccLookup::NotFound

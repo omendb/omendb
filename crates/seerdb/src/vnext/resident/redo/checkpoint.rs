@@ -56,7 +56,7 @@ pub(in crate::vnext::resident) fn checkpoint(
 fn validate_map(state: &Replay) -> Result<(), ResidentError> {
     let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
     let objects = std::array::from_fn(|_| OnceLock::new());
-    state.install(&buffer, &objects, &mut Versions::new())?;
+    state.install(&buffer, &objects)?;
     Ok(())
 }
 

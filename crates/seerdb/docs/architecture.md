@@ -78,8 +78,15 @@ waits for readers holding raw copies, not for snapshots. Replay resolves
 each installation in turn and starts with no live statuses. It still reads
 the bounded WAL segment into memory.
 
+`trim_cache()` writes unpinned dirty pages to an unlinked scratch file
+and frees their in-memory payloads. Reads reload the exact checksummed
+images, including pending owners. Logical page keys track installation
+changes across eviction. A spill is never a recovery input or a checkpoint
+image. Trimming is explicit; it does not reclaim logical page grants or
+impose an automatic cache target.
+
 RDB5 allows 128 installations including aborts, 32 objects, 32 inline
-writes per batch and 512 resident 512-byte pages. Admission reserves new
+writes per batch and 512 logical 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.
 

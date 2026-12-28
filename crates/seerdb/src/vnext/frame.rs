@@ -273,7 +273,14 @@ impl FrameMeta {
         if self.is_dirty() {
             return Err(FrameTransitionError::Dirty);
         }
-        self.begin_exclusive_state(FrameState::Evicting)
+        self.begin_exclusive_state(FrameState::Evicting)?;
+        // A complete write can fit between the optimistic clean check
+        // and the lifecycle CAS. Recheck with pins excluded before detach.
+        if self.is_dirty() {
+            self.abort_evict()?;
+            return Err(FrameTransitionError::Dirty);
+        }
+        Ok(())
     }
 
     /// Cancel eviction before the frame identity has been cleared.

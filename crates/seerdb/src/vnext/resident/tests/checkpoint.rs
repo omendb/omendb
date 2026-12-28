@@ -36,10 +36,12 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(db.checkpoint(), Err(ResidentError::Busy)));
+        assert_eq!(db.trim_cache().unwrap(), 2);
         update(&db);
         let keys: Vec<_> = (0..24).map(|i| [b'x', i]).collect();
         let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
         db.commit(&writes).unwrap();
+        assert!(db.trim_cache().unwrap() > 2);
         resume.send(()).unwrap();
         assert_eq!(checkpoint.join().unwrap().get(), 1);
     });

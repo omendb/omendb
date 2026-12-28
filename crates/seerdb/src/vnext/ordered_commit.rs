@@ -1,7 +1,7 @@
 //! Ordered MVCC commit orchestration.
 //!
-//! Resident trees install tentative heads before entering the WAL. Their pool
-//! has no writeback path. Device-backed trees still require decision and undo
+//! Resident trees install tentative heads before entering the WAL. Spills
+//! are never restart inputs. Device-backed trees still require decision and undo
 //! durability first: logical WAL cannot reconstruct a tentative physical split.
 //! Both paths share intents, owner status, decision order and publication.
 
@@ -149,7 +149,7 @@ impl<'a> OrderedCommitCoordinator<'a> {
             resolved: false,
         };
         if resident.is_some() {
-            // No page can reach a device, even during a split. Leave the
+            // No tentative page can become restart authority. Leave the
             // owner active while readers follow its complete predecessor.
             self.apply_resident(
                 buffer,
