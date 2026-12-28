@@ -4,6 +4,7 @@
 //! publishes each object's logical existence. There is no page writeback,
 //! log recycling, object deletion or user-visible prepared transaction.
 
+mod group;
 mod redo;
 #[cfg(test)]
 mod tests;
@@ -119,37 +120,25 @@ impl Reservation {
 
 // Each slot covers a full private batch through submission. Dropping a
 // preparer cannot abandon an owner, snapshot, intent or frame reservation.
-struct Preparation<'a> {
+struct Preparation {
     effects: Vec<write_set::PrivateEffect>,
-    _slot: PreparationSlot<'a>,
+    _slot: PreparationSlot,
 }
 
-struct PreparationSlot<'a>(&'a AtomicUsize);
+struct PreparationSlot(Arc<AtomicUsize>);
 
-impl Drop for PreparationSlot<'_> {
+impl Drop for PreparationSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// The only input that can bypass logical WAL normalization. Construction
-/// stays with the resident runtime and its exclusive writer grant.
-pub(super) struct PhysicalInstall<'a> {
-    pub effects: &'a [FinalEffect],
-    db: &'a ResidentDatabase,
-    writer: &'a mut Writer,
-    cancel: &'a AtomicBool,
-}
-
-impl<'a> PhysicalInstall<'a> {
-    pub fn capture(self) -> Result<(Vec<u8>, &'a AtomicBool), OrderedCommitError> {
-        Ok((redo::capture(self.db, self.writer)?, self.cancel))
     }
 }
 
 struct Writer {
     reservation: Reservation,
     last_owner: u64,
+    // A group's first member is already folded into the pages, but an
+    // in-flight reader may still hold a copy of its original owner tag.
+    folded: Option<TxnId>,
     versions: Versions,
     // Preallocated before admission. With one writer, final changed pages
     // include every split destination and no move can race list closure.
@@ -172,7 +161,8 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 pub struct ResidentDatabase {
     buffer: BufferPool,
     objects: Directory,
-    preparing: AtomicUsize,
+    preparing: Arc<AtomicUsize>,
+    window: Mutex<group::Window>,
     writer: Mutex<Writer>,
     copies: RwLock<()>,
     undo: UndoStore,
@@ -222,10 +212,12 @@ impl ResidentDatabase {
         Ok(Self {
             buffer,
             objects,
-            preparing: AtomicUsize::new(0),
+            preparing: Arc::new(AtomicUsize::new(0)),
+            window: Mutex::new(group::Window::Closed),
             writer: Mutex::new(Writer {
                 reservation: Reservation::Wal(wal.clone()),
                 last_owner,
+                folded: None,
                 versions,
                 changed: Vec::with_capacity(FRAMES),
             }),
@@ -253,6 +245,24 @@ impl ResidentDatabase {
         };
         let prior_cut =
             CommitSeq::new(self.frontier.snapshot().get() - u64::from(commit.is_some()));
+        self.resolve_pages(writer, commit, prior_cut)?;
+        // All new copies are terminal now. Quiesce only to retire the
+        // status; readers may run throughout the page rewrites above.
+        let _exclusive = self.copies.write().map_err(|_| ResidentError::Fenced)?;
+        if let Some(first) = writer.folded.take() {
+            self.statuses.retire_terminal(first)?;
+        }
+        self.statuses.retire_terminal(owner)?;
+        Ok(())
+    }
+
+    fn resolve_pages(
+        &self,
+        writer: &mut Writer,
+        commit: Option<CommitSeq>,
+        prior_cut: CommitSeq,
+    ) -> Result<(), ResidentError> {
+        let owner = TxnId::new(writer.last_owner);
         for key in writer.changed.drain(..) {
             let page = self.buffer.pin(key)?;
             let resolved =
@@ -269,36 +279,37 @@ impl ResidentDatabase {
                     .store(commit.map_or(0, CommitSeq::get), Ordering::Release);
             }
         }
-        // All new copies are terminal now. Quiesce only to retire the
-        // status; readers may run throughout the page rewrites above.
-        let _exclusive = self.copies.write().map_err(|_| ResidentError::Fenced)?;
-        self.statuses.retire_terminal(owner)?;
         Ok(())
     }
 
     /// Accept 1–32 writes; first use creates an object in this decision.
-    /// At most 128 installations (including durable losers) fit this format.
+    /// A disjoint batch can join one in-progress installation for a shared
+    /// WAL sync. Each caller still owns a distinct commit result. Contention
+    /// outside the join window returns Busy. At most 128 installations
+    /// (including durable losers) fit this format.
     pub fn commit(&self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
-        self.commit_cancellable(writes, &AtomicBool::new(false))
+        let cancel = AtomicBool::new(false);
+        let prepared = self.prepare(writes, &cancel)?;
+        self.submit(prepared, None)
     }
 
-    /// Up to two callers may prepare private batches concurrently. Installation
-    /// remains exclusive and nonblocking on contention. Check cancellation at
-    /// preparation, installation admission and before decision submission.
+    /// A cancellable caller can lead a group but never lends a borrowed
+    /// cancellation flag to another thread. Cancellation ends at submission
+    /// of this transaction's own WAL outcome.
     pub fn commit_cancellable(
         &self,
         writes: &[ResidentWrite<'_>],
         cancel: &AtomicBool,
     ) -> Result<CommitPosition, ResidentError> {
         let prepared = self.prepare(writes, cancel)?;
-        self.install(prepared, cancel)
+        self.submit(prepared, Some(cancel))
     }
 
     fn prepare(
         &self,
         writes: &[ResidentWrite<'_>],
         cancel: &AtomicBool,
-    ) -> Result<Preparation<'_>, ResidentError> {
+    ) -> Result<Preparation, ResidentError> {
         self.admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
@@ -314,7 +325,7 @@ impl ResidentDatabase {
                 (used < PREPARATION_SLOTS).then_some(used + 1)
             })
             .map_err(|_| ResidentError::Busy)?;
-        let credit = PreparationSlot(&self.preparing);
+        let credit = PreparationSlot(self.preparing.clone());
         // The envelope is fixed-width for every owner, ordinal and undo ID.
         // Validate even superseded inputs without inventing a provisional ID.
         let scratch = [0u8; PAGE_BYTES];
@@ -346,120 +357,10 @@ impl ResidentDatabase {
         })
     }
 
-    fn install(
-        &self,
-        prepared: Preparation<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<CommitPosition, ResidentError> {
-        let mut writer = self.writer.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => ResidentError::Busy,
-            TryLockError::Poisoned(_) => ResidentError::Fenced,
-        })?;
-        self.admission
-            .ensure_read_admission()
-            .map_err(|_| ResidentError::Fenced)?;
-        if cancel.load(Ordering::Acquire) {
-            return Err(ResidentError::Cancelled);
-        }
-        let next = writer.last_owner + 1;
-        if next > MAX_INSTALLS {
-            return Err(ResidentError::Limit);
-        }
-        let owner = TxnId::new(next);
-        // All shared observations are made here, not at preparation time.
-        let mut create = [false; OBJECTS];
-        for effect in &prepared.effects {
-            let index = slot(effect.object)?;
-            create[index] = self.objects[index].get().is_none();
-        }
-        let roots = create.iter().filter(|&&new| new).count();
-        self.buffer
-            .check_resident_capacity(prepared.effects.len(), roots)?;
-        let effects: Vec<_> = prepared
-            .effects
-            .into_iter()
-            .map(|effect| effect.bind(owner))
-            .collect();
-        writer.reservation.ensure(&self.undo)?;
-        if cancel.load(Ordering::Acquire) {
-            return Err(ResidentError::Cancelled);
-        }
-        let mut attempt = Installation {
-            db: self,
-            resolved: false,
-        };
-        self.drain(&mut writer)?;
-        writer.last_owner = next;
-        let coordinator = OrderedCommitCoordinator::new(
-            &self.admission,
-            &self.appender,
-            &self.statuses,
-            &self.frontier,
-            &self.intents,
-            &self.undo,
-        );
-        let mut tx = coordinator.begin_write(owner)?;
-        for effect in &effects {
-            let object = descriptor(effect.object());
-            let entry = &self.objects[slot(effect.object())?];
-            if let Some(obj) = entry.get() {
-                if obj.creator.load(Ordering::Acquire) == 0 {
-                    obj.creator.store(PENDING | next, Ordering::Release);
-                }
-            } else {
-                let tree = BTreeObject::create(object, &self.buffer)?;
-                entry
-                    .set(Object {
-                        creator: AtomicU64::new(PENDING | next),
-                        tree,
-                    })
-                    .map_err(|_| ResidentError::Fenced)?;
-            }
-        }
-        let trees: Vec<_> = self
-            .objects
-            .iter()
-            .filter_map(OnceLock::get)
-            .map(|obj| &obj.tree)
-            .collect();
-        let plan = PhysicalInstall {
-            effects: &effects,
-            db: self,
-            writer: &mut writer,
-            cancel,
-        };
-        let result = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, Some(plan));
-        match result {
-            Ok(position) => {
-                attempt.resolved = true;
-                Ok(position)
-            }
-            Err(OrderedCommitError::Cancelled) => {
-                attempt.resolved = true;
-                Err(ResidentError::Cancelled)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
         ResidentSnapshot {
             db: self,
             cut: self.frontier.snapshot(),
-        }
-    }
-}
-
-struct Installation<'a> {
-    db: &'a ResidentDatabase,
-    resolved: bool,
-}
-
-impl Drop for Installation<'_> {
-    fn drop(&mut self) {
-        if !self.resolved {
-            self.db.admission.require_recovery();
-            self.db.frontier.require_recovery();
         }
     }
 }

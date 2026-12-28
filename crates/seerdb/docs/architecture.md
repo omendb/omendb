@@ -31,18 +31,25 @@ stay invisible. A complete final installation without an outcome is sealed
 as aborted on reopen, after validating the tree graph and required undo.
 RDB1 and RDB2 stores are rejected, not upgraded.
 
-Only the latest installation needs a live status. Before the next writer
-can split pages or copy records to undo, it resolves changed heads and
-object creators to a commit sequence or a terminal abort. Retirement waits
-for readers holding raw copies, not for snapshots. Replay resolves each
-installation in turn and starts with no live statuses. It still reads the
-bounded WAL segment into memory.
-
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving
 its original ordinal. It takes no snapshot or installation ID. One installer
 checks the current directory and frame budget and reads predecessors at
-the then-visible cut. Contention returns `Busy`; there is no group flush.
+the then-visible cut.
+
+During the first installation, a second `commit` can hand off a disjoint
+batch. The installer never waits to fill a group. Overlapping keys, a closed
+group or a contending `commit_cancellable` return `Busy`. Each member keeps
+its own installation and outcome frames. One WAL sync covers both, followed
+by one visible-prefix advance. The group is not an atomic transaction:
+process loss can leave only the first decision complete.
+
+At most two statuses remain live. Before the second member can split a
+page, the installer resolves the first member's heads and object creators
+to a terminal abort or an assigned CSN above the visible cut. Retirement
+waits for readers holding raw copies, not for snapshots. Replay resolves
+each installation in turn and starts with no live statuses. It still reads
+the bounded WAL segment into memory.
 
 RDB3 allows 128 installations including aborts, 32 objects, 32 inline
 writes per batch and 512 resident 512-byte pages. Admission reserves new

@@ -67,12 +67,29 @@ impl VisibilityFrontier {
         csn: CommitSeq,
     ) -> Result<CommitSeq, VisibilityError> {
         statuses.commit(txn, csn)?;
-        let visible = self.mark_ready(csn)?;
+        self.mark_ready(csn)
+    }
+
+    /// The exclusive resident installer has set every status in this
+    /// interval. Publish the whole prefix without allocating ready-set nodes.
+    pub(super) fn advance_resident(
+        &self,
+        prior: CommitSeq,
+        end: CommitSeq,
+    ) -> Result<(), VisibilityError> {
+        let state = self.state.lock().map_err(|_| VisibilityError::Poisoned)?;
+        let visible = self.snapshot();
+        if state.recovery_required || visible != prior || end <= prior || !state.ready.is_empty() {
+            return Err(VisibilityError::RecoveryRequired { visible, csn: end });
+        }
+        self.visible.store(end.get(), Ordering::Release);
+        drop(state);
+        self.advanced.notify_all();
         #[cfg(test)]
         if let Some(hook) = self.after_publish {
-            hook(csn, visible);
+            hook(end, self.snapshot());
         }
-        Ok(visible)
+        Ok(())
     }
 
     /// Complete one synchronous commit: publish its status and CSN as ready, then

@@ -1,3 +1,5 @@
+mod group_flush;
+
 use super::*;
 use std::fs;
 use std::process::{Command, exit};
@@ -187,7 +189,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         let cancel = AtomicBool::new(false);
         let batch = db.prepare(&[put(ROWS, b"x", b"later")], &cancel).unwrap();
         assert!(matches!(
-            db.install(batch, &cancel),
+            db.submit(batch, Some(&cancel)),
             Err(ResidentError::Busy)
         ));
         assert_eq!(db.preparing.load(Ordering::Acquire), 1);
@@ -234,7 +236,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
             value.fill(0);
             ready.send(()).unwrap();
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
-            db_ref.install(batch, &cancel).unwrap()
+            db_ref.submit(batch, Some(&cancel)).unwrap()
         });
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(db.writer.try_lock().unwrap().last_owner, 0);
@@ -301,7 +303,7 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
     assert_eq!(db.preparing.load(Ordering::Acquire), 1);
     cancel.store(true, Ordering::Release);
     assert!(matches!(
-        db.install(held, &cancel),
+        db.submit(held, Some(&cancel)),
         Err(ResidentError::Cancelled)
     ));
     assert_eq!(db.preparing.load(Ordering::Acquire), 0);
@@ -689,6 +691,10 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("group-") {
+        group_flush::run(path, &point);
+        panic!("group did not exit at {point}");
+    }
     if point == "follow-up" {
         let db = reopen(path).unwrap();
         db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
@@ -701,7 +707,7 @@ fn crash_child() {
             exit(42);
         }
         if point == "published" {
-            // Inside publish_commit, before the coordinator can complete or ACK.
+            // After prefix publication, before completion or ACK.
             db.frontier.after_publish = Some(|csn, visible| {
                 assert_eq!(visible, csn);
                 exit(42);

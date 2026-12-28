@@ -123,75 +123,24 @@ impl<'a> OrderedCommitCoordinator<'a> {
         buffer: &BufferPool,
         trees: &[&BTreeObject],
     ) -> Result<CommitPosition, OrderedCommitError> {
-        self.commit_with_images(transaction, buffer, trees, None)
-    }
-
-    pub(super) fn commit_with_images(
-        &self,
-        transaction: &mut Transaction,
-        buffer: &BufferPool,
-        trees: &[&BTreeObject],
-        physical: Option<super::resident::PhysicalInstall<'_>>,
-    ) -> Result<CommitPosition, OrderedCommitError> {
         self.ensure_open()?;
         let _runtime_admission = self.runtime_admission.admit_commit()?;
         if transaction.phase() != TransactionPhase::Active {
             return Err(OrderedCommitError::WrongPhase(transaction.phase()));
         }
 
-        let logical;
-        let effects = if let Some(plan) = &physical {
-            // Only the resident runtime can construct this input. It already
-            // checked every record before binding effects to the installer.
-            assert!(buffer.is_resident_only() && transaction.mutations().is_empty());
-            plan.effects
-        } else {
-            logical = transaction.final_effects()?;
-            &logical
-        };
+        let effects = transaction.final_effects()?;
         let resident = buffer.admit_resident_install(effects.len())?;
         if resident.is_some() {
             // A preceding installer may have fenced after our initial check.
             self.ensure_open()?;
         }
-        let intent_guard = self.intents.try_acquire(transaction.id(), effects)?;
-        let objects = self.preflight(buffer, trees, effects, physical.is_some())?;
-        self.require_active_status(transaction.id())?;
-
+        let PreparedSet {
+            intent_guard,
+            mut prepared_effects,
+            mut max_required_undo,
+        } = self.prepare_set(transaction, buffer, trees, &effects, false)?;
         let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
-        let mut prepared_effects = Vec::with_capacity(effects.len());
-        let mut max_required_undo = None;
-        for effect in effects {
-            let tree = objects
-                .get(&effect.object())
-                .copied()
-                .ok_or(OrderedCommitError::MissingObject(effect.object()))?;
-            let prepared = match installer.prepare(
-                tree,
-                buffer,
-                &intent_guard,
-                effect,
-                InstallContext::Live {
-                    snapshot: transaction.snapshot(),
-                },
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    if prepare_failure_requires_fence(&error) {
-                        self.fence_admission();
-                    }
-                    return Err(OrderedCommitError::Install(error));
-                }
-            };
-            if let Some(version) = prepared.required_undo() {
-                max_required_undo = Some(max_version(max_required_undo, version));
-            }
-            if let PrepareEffectResult::Prepared(prepared) = prepared {
-                prepared_effects.push((tree, prepared));
-            }
-        }
-
-        transaction.begin_validation()?;
         // Declared after intents and drain membership: unresolved Drop fences
         // and wakes waiters before either of those capabilities is released.
         let mut responsibility = CommitResponsibility {
@@ -202,40 +151,17 @@ impl<'a> OrderedCommitCoordinator<'a> {
         if resident.is_some() {
             // No page can reach a device, even during a split. Leave the
             // owner active while readers follow its complete predecessor.
-            self.sync_history(max_required_undo.take())?;
-            for (tree, prepared) in prepared_effects.drain(..) {
-                installer.apply_prepared(tree, buffer, &intent_guard, &prepared)?;
-            }
+            self.apply_resident(
+                buffer,
+                &intent_guard,
+                &mut prepared_effects,
+                max_required_undo.take(),
+            )?;
         }
 
-        let digest = if let Some(plan) = physical {
-            let (images, cancel) = plan.capture()?;
-            let owner = responsibility.transaction.id();
-            let digest = crc32c::crc32c(&images);
-            self.appender
-                .append_resident_frame(super::LogRecord::ResidentInstall { owner, images })?;
-            // Last cancellation point. A complete installation retains its
-            // topology, even if the outcome frame is lost before sync.
-            if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                let end =
-                    self.appender
-                        .append_resident_frame(super::LogRecord::ResidentOutcome {
-                            owner,
-                            commit: None,
-                            digest,
-                        })?;
-                self.appender.sync_through(end)?;
-                self.abort(responsibility.transaction)?;
-                responsibility.resolved = true;
-                return Err(OrderedCommitError::Cancelled);
-            }
-            Some(digest)
-        } else {
-            None
-        };
         let ticket = match self
             .appender
-            .append_decision(responsibility.transaction, digest)
+            .append_decision(responsibility.transaction, None)
         {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -294,6 +220,97 @@ impl<'a> OrderedCommitCoordinator<'a> {
         }
         intent_guard.release();
         Ok(position)
+    }
+
+    // The resident group holds runtime admission and its own failure fence
+    // until all accepted members publish. Retain each intent through that cut.
+    pub(super) fn install_resident(
+        &self,
+        transaction: &mut Transaction,
+        buffer: &BufferPool,
+        trees: &[&BTreeObject],
+        effects: &[FinalEffect],
+    ) -> Result<super::WriteIntentGuard<'a>, OrderedCommitError> {
+        self.ensure_open()?;
+        let _installer = buffer
+            .admit_resident_install(effects.len())?
+            .expect("resident group requires a resident pool");
+        let mut set = self.prepare_set(transaction, buffer, trees, effects, true)?;
+        self.apply_resident(
+            buffer,
+            &set.intent_guard,
+            &mut set.prepared_effects,
+            set.max_required_undo,
+        )?;
+        Ok(set.intent_guard)
+    }
+
+    fn apply_resident(
+        &self,
+        buffer: &BufferPool,
+        intent_guard: &super::WriteIntentGuard<'_>,
+        prepared: &mut Vec<PreparedEntry<'_>>,
+        required: Option<VersionId>,
+    ) -> Result<(), OrderedCommitError> {
+        self.sync_history(required)?;
+        let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
+        for (tree, effect) in prepared.drain(..) {
+            installer.apply_prepared(tree, buffer, intent_guard, &effect)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_set<'tree>(
+        &self,
+        transaction: &mut Transaction,
+        buffer: &BufferPool,
+        trees: &[&'tree BTreeObject],
+        effects: &[FinalEffect],
+        sizes_checked: bool,
+    ) -> Result<PreparedSet<'a, 'tree>, OrderedCommitError> {
+        let intent_guard = self.intents.try_acquire(transaction.id(), effects)?;
+        let objects = self.preflight(buffer, trees, effects, sizes_checked)?;
+        self.require_active_status(transaction.id())?;
+
+        let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
+        let mut prepared_effects = Vec::with_capacity(effects.len());
+        let mut max_required_undo = None;
+        for effect in effects {
+            let tree = objects
+                .get(&effect.object())
+                .copied()
+                .ok_or(OrderedCommitError::MissingObject(effect.object()))?;
+            let prepared = match installer.prepare(
+                tree,
+                buffer,
+                &intent_guard,
+                effect,
+                InstallContext::Live {
+                    snapshot: transaction.snapshot(),
+                },
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if prepare_failure_requires_fence(&error) {
+                        self.fence_admission();
+                    }
+                    return Err(OrderedCommitError::Install(error));
+                }
+            };
+            if let Some(version) = prepared.required_undo() {
+                max_required_undo = Some(max_version(max_required_undo, version));
+            }
+            if let PrepareEffectResult::Prepared(prepared) = prepared {
+                prepared_effects.push((tree, prepared));
+            }
+        }
+
+        transaction.begin_validation()?;
+        Ok(PreparedSet {
+            intent_guard,
+            prepared_effects,
+            max_required_undo,
+        })
     }
 
     /// Whether an unresolved runtime failure has stopped further write
@@ -396,6 +413,13 @@ impl<'a> OrderedCommitCoordinator<'a> {
     }
 }
 
+type PreparedEntry<'tree> = (&'tree BTreeObject, Box<super::PreparedOrderedMvccEffect>);
+struct PreparedSet<'runtime, 'tree> {
+    intent_guard: super::WriteIntentGuard<'runtime>,
+    prepared_effects: Vec<PreparedEntry<'tree>>,
+    max_required_undo: Option<VersionId>,
+}
+
 /// Owns an attempt even when append panics before returning a ticket. Returned
 /// errors and unwinds have the same terminal fence; only a proven clean refusal
 /// or completed visible transaction disarms it.
@@ -431,8 +455,6 @@ fn prepare_failure_requires_fence(error: &OrderedMvccInstallError) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrderedCommitError {
-    #[error("resident installation cancelled before commit")]
-    Cancelled,
     #[error("ordered commit coordinator is fenced until recovery/reopen")]
     Fenced,
     #[error("ordered commit requires an active transaction, found {0:?}")]
