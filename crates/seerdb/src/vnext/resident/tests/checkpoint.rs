@@ -64,7 +64,15 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
 
 #[test]
 fn interrupted_replacement_selects_old_or_complete_new_and_replays_suffix() {
-    for point in ["captured", "created", "synced", "renamed", "published"] {
+    for point in [
+        "captured",
+        "image",
+        "images-synced",
+        "created",
+        "synced",
+        "renamed",
+        "published",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let selected = path.join("resident.base");
@@ -74,8 +82,11 @@ fn interrupted_replacement_selects_old_or_complete_new_and_replays_suffix() {
         let prior = fs::read(&selected).unwrap();
         update(&db);
         drop(db);
+        let mut high_water = None;
         for _ in 0..2 {
             crash(path, &format!("checkpoint-{point}"));
+            let len = fs::metadata(path.join("resident.images")).unwrap().len();
+            assert_eq!(*high_water.get_or_insert(len), len);
             assert_eq!(
                 fs::read(&selected).unwrap() == prior,
                 !matches!(point, "renamed" | "published")
@@ -113,6 +124,116 @@ fn missing_checkpoint_history_is_not_replaced_by_a_newer_tree() {
         reopen(dir.path()),
         Err(ResidentError::Invalid("invalid checkpoint bounds"))
     ));
+}
+
+#[test]
+fn incremental_images_keep_clean_pages_and_reuse_only_unselected_slots() {
+    use crate::vnext::page_image::{IMAGE_FILE_HEADER_SIZE, page_image_bytes};
+    let size = page_image_bytes(PAGE_BYTES as u32).unwrap() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resident.images");
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    db.checkpoint().unwrap();
+    let initial = fs::read(&path).unwrap();
+    assert_eq!(initial.len(), IMAGE_FILE_HEADER_SIZE + 2 * size);
+    let old = db.snapshot();
+    for n in 2..=10u8 {
+        db.commit(&[put(ROWS, b"r", &[n])]).unwrap();
+        assert_eq!(db.checkpoint().unwrap().get(), u64::from(n));
+        let images = fs::read(&path).unwrap();
+        // The index remains at its initial location. Two alternating row
+        // slots suffice even with a reader at the first cut.
+        assert_eq!(images.len(), initial.len() + size);
+        assert_eq!(
+            &images[initial.len() - size..initial.len()],
+            &initial[initial.len() - size..]
+        );
+        if n == 2 {
+            assert!(images.starts_with(&initial));
+        }
+        db.checkpoint().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), images);
+    }
+    assert_eq!(
+        old.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(vec![10])
+    );
+    assert_eq!(
+        db.snapshot().lookup(INDEX, b"old").unwrap(),
+        MvccLookup::Found(b"r".to_vec())
+    );
+}
+
+#[test]
+fn valid_old_image_in_a_reused_slot_cannot_satisfy_a_new_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let images = dir.path().join("resident.images");
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    db.checkpoint().unwrap();
+    let first = fs::read(&images).unwrap();
+    for value in [b"two", b"end"] {
+        db.commit(&[put(ROWS, b"r", value)]).unwrap();
+        db.checkpoint().unwrap();
+    }
+    drop(db);
+    // Same incarnation, key, offset and internally valid envelope, but
+    // the selected map binds the exact bytes of the third generation.
+    let mut current = fs::read(&images).unwrap();
+    assert!(!current.starts_with(&first));
+    current[..first.len()].copy_from_slice(&first);
+    fs::write(images, current).unwrap();
+    assert!(matches!(
+        reopen(dir.path()),
+        Err(ResidentError::Invalid(
+            "checkpoint image does not match map"
+        ))
+    ));
+}
+
+#[test]
+fn unselected_torn_image_is_reusable_but_a_selected_image_is_mandatory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let images = path.join("resident.images");
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    db.checkpoint().unwrap();
+    let before = fs::read(&images).unwrap();
+    update(&db);
+    drop(db);
+    crash(path, "checkpoint-image");
+    let torn = fs::metadata(&images).unwrap().len() - 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&images)
+        .unwrap()
+        .set_len(torn)
+        .unwrap();
+    assert!(fs::read(&images).unwrap().starts_with(&before));
+    let db = reopen(path).unwrap();
+    check_recovered_pair(&db, 2, false, false);
+    db.checkpoint().unwrap();
+    drop(db);
+    let mut valid = fs::read(&images).unwrap();
+    assert!(valid.starts_with(&before));
+    *valid.last_mut().unwrap() ^= 1;
+    fs::write(&images, &valid).unwrap();
+    assert!(matches!(
+        reopen(path),
+        Err(ResidentError::Image(PageStoreError::Corruption(_)))
+    ));
+    fs::write(&images, before).unwrap();
+    assert!(
+        matches!(reopen(path), Err(ResidentError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+    );
 }
 
 #[test]

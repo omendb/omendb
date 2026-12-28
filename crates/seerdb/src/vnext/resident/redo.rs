@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 // Fixed format: authoritative v4 inline trees, 512-byte pages, no reuse.
 // Even the largest legal history fits segment zero; rotation is not recovery.
-const FORMAT: &[u8] = b"RDB4";
+const FORMAT: &[u8] = b"RDB5";
 // The empty base has an owner, format and store ID. A full installation
 // also names an undo watermark, directory count and every page. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
@@ -69,6 +69,13 @@ pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, Ordered
     Ok(out)
 }
 
+// Replay replaces the entire entry on a WAL edit, dropping the old
+// placement even when later outcome resolution changes the bytes again.
+struct Image {
+    bytes: Vec<u8>,
+    location: Option<ImageLocation>,
+}
+
 #[derive(Default)]
 pub(super) struct Replay {
     pub(super) cut: CommitSeq,
@@ -76,7 +83,7 @@ pub(super) struct Replay {
     objects: BTreeMap<StorageObjectId, (u64, ObjectMetadata)>,
     pub(super) last_owner: u64,
     pub(super) seal: Option<LogRecord>,
-    pages: BTreeMap<PageKey, Vec<u8>>,
+    pages: BTreeMap<PageKey, Image>,
 }
 
 fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
@@ -253,8 +260,13 @@ impl Replay {
                 .split_off(..PAGE_BYTES)
                 .ok_or(Invalid("short image"))?;
             let resolved = BTreeObject::resolve_resident(page, bytes, owner, commit, self.cut)?;
-            self.pages
-                .insert(key, resolved.unwrap_or_else(|| bytes.to_vec()));
+            self.pages.insert(
+                key,
+                Image {
+                    bytes: resolved.unwrap_or_else(|| bytes.to_vec()),
+                    location: None,
+                },
+            );
             last = Some(key);
         }
         if self.pages.len() as u64 != total {
@@ -270,8 +282,8 @@ impl Replay {
         objects: &Directory,
         versions: &mut Versions,
     ) -> Result<u64, ResidentError> {
-        for (&key, bytes) in &self.pages {
-            let guard = buffer.create_page(key, bytes)?;
+        for (&key, image) in &self.pages {
+            let guard = buffer.create_page(key, &image.bytes)?;
             versions.insert(key, guard.stable_version()?);
         }
         for (&id, &(creator, meta)) in &self.objects {

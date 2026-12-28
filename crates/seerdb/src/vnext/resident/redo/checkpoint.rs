@@ -1,15 +1,26 @@
-//! One mandatory, self-contained map of resolved pages. The cut can also
+//! One mandatory map of immutable resolved images. The cut can also
 //! pin one unresolved installation in the immutable WAL. Never derive a
 //! decision from the live frontier or from the end of a checkpoint scan.
 
+mod images;
 use super::*;
 use crate::vnext::segment_log::WAL_HEADER_BYTES;
+use images::Arena;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 
 const NAME: &str = "resident.base";
 const BUILD: &str = "resident.build";
-const LIMIT: usize = 128 + OBJECTS * 32 + FRAMES * PAGE_BYTES;
+const LIMIT: usize = 128 + OBJECTS * 32 + FRAMES * 16;
+
+fn coverage(resume: usize, undo: u64) -> Result<PageDependencies, ResidentError> {
+    let wal =
+        Lsn::from_wal_position(0, resume as u64).ok_or(Invalid("invalid image WAL boundary"))?;
+    Ok(PageDependencies::new(
+        wal,
+        (undo != 0).then_some(VersionId::new(undo)),
+    ))
+}
 
 pub(super) fn lsn(bytes: &[u8]) -> Result<Lsn, ResidentError> {
     Lsn::from_wal_position(0, bytes.len() as u64).ok_or(Invalid("invalid checkpoint position"))
@@ -19,7 +30,8 @@ pub(in crate::vnext::resident) fn initialize(
     wal: &SegmentedFileLogDevice,
 ) -> Result<(), ResidentError> {
     let bytes = wal.resident_prefix()?;
-    publish(wal, &Replay::default(), &bytes, bytes.len())
+    let mut arena = Arena::create(wal)?;
+    publish(wal, &Replay::default(), &bytes, bytes.len(), &mut arena)
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
@@ -29,11 +41,15 @@ pub(in crate::vnext::resident) fn checkpoint(
     let bytes = wal.resident_prefix()?;
     #[cfg(test)]
     tests::checkpoint::stage("captured");
-    let (mut state, resume) = load(wal, &bytes, undo)?;
+    // A prior rename may have succeeded without a confirmed directory
+    // sync. Stabilize the selected manifest before reusing any other slot.
+    durable_fs::fsync_dir(wal.resident_directory())?;
+    let mut arena = Arena::open(wal)?;
+    let (mut state, resume) = load_map(wal, &bytes, undo, &mut arena)?;
     let resume = state.advance(&bytes, resume, undo, false)?;
     validate_map(&state)?;
     wal.sync_through(lsn(&bytes)?)?;
-    publish(wal, &state, &bytes, resume)?;
+    publish(wal, &state, &bytes, resume, &mut arena)?;
     Ok(state.cut)
 }
 
@@ -49,7 +65,9 @@ fn publish(
     state: &Replay,
     bytes: &[u8],
     resume: usize,
+    arena: &mut Arena,
 ) -> Result<(), ResidentError> {
+    let dependencies = coverage(resume, state.undo)?;
     let mut out = header(wal.store());
     for field in [
         bytes.len() as u64,
@@ -62,7 +80,7 @@ fn publish(
     ] {
         out.extend_from_slice(&field.to_le_bytes());
     }
-    // Dense, never-reused page IDs make the directory the entire map.
+    // Dense logical page IDs give the placement array its canonical order.
     for (id, (creator, meta)) in &state.objects {
         for field in [
             id.get(),
@@ -73,9 +91,13 @@ fn publish(
             out.extend_from_slice(&field.to_le_bytes());
         }
         for page in 0..meta.next_page().get() {
-            out.extend_from_slice(&state.pages[&PageKey::new(*id, PageId::new(page))]);
+            let key = PageKey::new(*id, PageId::new(page));
+            let location = arena.place(key, &state.pages[&key], dependencies)?;
+            out.extend_from_slice(&location.offset().to_le_bytes());
+            out.extend_from_slice(&u64::from(location.checksum()).to_le_bytes());
         }
     }
+    arena.sync()?;
     out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
     // The store lease and checkpoint mutex exclude competing publishers.
     // Reclaim the single scratch name left by any interrupted build.
@@ -106,6 +128,15 @@ pub(super) fn load(
     wal: &SegmentedFileLogDevice,
     bytes: &[u8],
     undo: &UndoStore,
+) -> Result<(Replay, usize), ResidentError> {
+    load_map(wal, bytes, undo, &mut Arena::open(wal)?)
+}
+
+fn load_map(
+    wal: &SegmentedFileLogDevice,
+    bytes: &[u8],
+    undo: &UndoStore,
+    arena: &mut Arena,
 ) -> Result<(Replay, usize), ResidentError> {
     let mut file = File::open(wal.resident_directory().join(NAME))?;
     let len = file.metadata()?.len();
@@ -173,6 +204,7 @@ pub(super) fn load(
             return Err(Invalid("invalid crossing installation"));
         }
     }
+    let dependencies = coverage(resume, state.undo)?;
     let mut previous = StorageObjectId::new(0);
     for _ in 0..count {
         let id = StorageObjectId::new(number(&mut input)?);
@@ -192,12 +224,12 @@ pub(super) fn load(
             .objects
             .insert(id, (creator, ObjectMetadata::new(root, next)));
         for page in 0..next.get() {
-            let image = input
-                .split_off(..PAGE_BYTES)
-                .ok_or(Invalid("short checkpoint page"))?;
-            state
-                .pages
-                .insert(PageKey::new(id, PageId::new(page)), image.to_vec());
+            let key = PageKey::new(id, PageId::new(page));
+            let offset = number(&mut input)?;
+            let checksum = u32::try_from(number(&mut input)?)
+                .map_err(|_| Invalid("invalid image checksum"))?;
+            let image = arena.read(key, ImageLocation::new(offset, checksum), dependencies)?;
+            state.pages.insert(key, image);
         }
     }
     if !input.is_empty() {

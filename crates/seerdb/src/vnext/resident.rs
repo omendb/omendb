@@ -55,6 +55,8 @@ pub enum ResidentError {
     #[error(transparent)]
     Buffer(#[from] BufferError),
     #[error(transparent)]
+    Image(#[from] PageStoreError),
+    #[error(transparent)]
     Tree(#[from] BTreeError),
     #[error(transparent)]
     Status(#[from] StatusTableError),
