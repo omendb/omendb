@@ -9,8 +9,8 @@ impl BTreeObject {
     pub(crate) fn validate_resident(
         &self,
         buffer: &BufferPool,
-        created: CommitSeq,
-        cut: CommitSeq,
+        outcomes: &[Option<CommitSeq>],
+        creator: crate::vnext::TxnId,
         undo: u64,
     ) -> Result<(), BTreeError> {
         let bound = self.metadata().next_page();
@@ -71,7 +71,10 @@ impl BTreeObject {
                         let RecordOwner::Transaction(owner) = record.owner() else {
                             return Err(bad("expected resident decision owner"));
                         };
-                        if !(created.get()..=cut.get()).contains(&owner.get())
+                        if !(1..=outcomes.len() as u64).contains(&owner.get())
+                            || (outcomes[owner.get() as usize - 1].is_some()
+                                && (owner < creator
+                                    || outcomes[creator.get() as usize - 1].is_none()))
                             || record.install_identity().is_none()
                             || record.undo_head().is_some_and(|id| id.get() > undo)
                         {

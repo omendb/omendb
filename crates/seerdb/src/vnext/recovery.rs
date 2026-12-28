@@ -108,7 +108,9 @@ impl RecoveryAssembler {
     ) -> Result<Option<RecoveredTransaction>, RecoveryError> {
         self.advance_lsn(end_lsn)?;
         match record {
-            LogRecord::Resident { .. } => Err(RecoveryError::PhysicalRecord),
+            LogRecord::ResidentInstall { .. } | LogRecord::ResidentOutcome { .. } => {
+                Err(RecoveryError::PhysicalRecord)
+            }
             LogRecord::Mutation(mutation) => {
                 let txn = mutation.txn_id();
                 if txn.get() == 0 {

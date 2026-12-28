@@ -2,6 +2,30 @@ use super::*;
 use std::fs;
 use std::process::{Command, exit};
 
+// Concurrent child teardown can briefly keep a released OS lock alive.
+// Never use this for the live-owner exclusion assertion or retry I/O errors.
+fn after_release<T>(
+    mut open: impl FnMut() -> Result<T, ResidentError>,
+) -> Result<T, ResidentError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match open() {
+            Err(ResidentError::Store(StoreError::Busy)) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn reopen(path: &Path) -> Result<ResidentDatabase, ResidentError> {
+    after_release(|| ResidentDatabase::open(path))
+}
+
+fn reacquire(path: &Path) -> StoreDirectory {
+    after_release(|| StoreDirectory::open(path, None).map_err(ResidentError::from)).unwrap()
+}
+
 const ROWS: StorageObjectId = StorageObjectId::new(1);
 const INDEX: StorageObjectId = StorageObjectId::new(2);
 
@@ -61,7 +85,7 @@ fn split_images_restore_exact_allocation_and_continue_after_two_reopens() {
     let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
     assert_eq!(expected.len(), keys.len());
     drop(db);
-    let db = ResidentDatabase::open(dir.path()).unwrap();
+    let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata(),
         before
@@ -75,7 +99,7 @@ fn split_images_restore_exact_allocation_and_continue_after_two_reopens() {
         .unwrap();
     assert_eq!(pos.csn.get(), 9);
     drop(db);
-    let db = ResidentDatabase::open(dir.path()).unwrap();
+    let db = reopen(dir.path()).unwrap();
     let view = db.snapshot();
     assert_eq!(view.created_at(INDEX).unwrap(), Some(pos.csn));
     assert_eq!(
@@ -119,7 +143,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     seed(&db);
     drop(db);
 
-    let store = StoreDirectory::open(dir.path(), None).unwrap();
+    let store = reacquire(dir.path());
     let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
     let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
     let replay = redo::Replay::read(&wal, &undo).unwrap();
@@ -161,7 +185,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     check(&db.snapshot(), b"new");
     drop(db);
     drop(store);
-    let db = ResidentDatabase::open(dir.path()).unwrap();
+    let db = reopen(dir.path()).unwrap();
     check(&db.snapshot(), b"new");
 }
 
@@ -179,6 +203,105 @@ fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     assert_eq!(db.snapshot().cut().get(), 1);
 }
 
+#[test]
+fn cancelled_split_survives_a_sibling_commit_and_reopen() {
+    struct CancelAfterInstall {
+        wal: Arc<SegmentedFileLogDevice>,
+        cancel: Arc<AtomicBool>,
+    }
+    impl LogDevice for CancelAfterInstall {
+        fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
+            let lsn = self.wal.append(bytes)?;
+            self.cancel.store(true, Ordering::Release);
+            Ok(lsn)
+        }
+        fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
+            self.wal.sync_through(lsn)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    db.commit(&[put(ROWS, &[0], b"seed")]).unwrap();
+    drop(db);
+
+    let store = reacquire(dir.path());
+    let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
+    let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
+    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let device = CancelAfterInstall {
+        wal,
+        cancel: cancel.clone(),
+    };
+    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+    drop(store);
+    let old = db.snapshot();
+    let keys: Vec<_> = (0..24u8).map(|key| [key]).collect();
+    let mut writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+    writes.push(put(INDEX, b"loser", b"hidden"));
+    assert!(matches!(
+        db.commit_cancellable(&writes, &cancel),
+        Err(ResidentError::Cancelled)
+    ));
+    let split = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
+    assert_ne!(split.root(), PageId::new(0));
+    assert_eq!(db.snapshot().cut().get(), 1);
+    assert_eq!(db.snapshot().created_at(INDEX).unwrap(), None);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, &[0]).unwrap(),
+        MvccLookup::Found(b"seed".to_vec())
+    );
+
+    let position = db.commit(&[put(ROWS, &[25], b"winner")]).unwrap();
+    assert_eq!(position.csn.get(), 2);
+    assert_eq!(old.lookup(ROWS, &[25]).unwrap(), MvccLookup::NotFound);
+    let final_meta = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
+    assert!(final_meta.next_page() >= split.next_page());
+    drop(db);
+
+    let db = reopen(dir.path()).unwrap();
+    let view = db.snapshot();
+    assert_eq!(
+        view.object(ROWS).unwrap().unwrap().tree.metadata(),
+        final_meta
+    );
+    assert_eq!(view.created_at(INDEX).unwrap(), None);
+    assert_eq!(
+        view.range(ROWS, &[], &[255]).unwrap(),
+        vec![(vec![0], b"seed".to_vec()), (vec![25], b"winner".to_vec())]
+    );
+    assert_eq!(
+        db.statuses.status(TxnId::new(2)).unwrap(),
+        Some(TransactionStatus::Aborted)
+    );
+    assert_eq!(
+        db.statuses.status(TxnId::new(3)).unwrap(),
+        Some(TransactionStatus::Committed(position.csn))
+    );
+    db.commit(&[put(INDEX, b"live", b"ok"), put(ROWS, &[0], b"updated")])
+        .unwrap();
+    assert_eq!(view.created_at(INDEX).unwrap(), None);
+    assert_eq!(
+        view.lookup(ROWS, &[0]).unwrap(),
+        MvccLookup::Found(b"seed".to_vec())
+    );
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().created_at(INDEX).unwrap(),
+        Some(CommitSeq::new(3))
+    );
+    assert_eq!(
+        db.snapshot().range(INDEX, &[], &[255]).unwrap(),
+        vec![(b"live".to_vec(), b"ok".to_vec())]
+    );
+    assert_eq!(
+        db.snapshot().lookup(ROWS, &[0]).unwrap(),
+        MvccLookup::Found(b"updated".to_vec())
+    );
+}
+
 // Exit without destructors in a child test process, never in the test runner.
 struct CrashWal {
     inner: Arc<SegmentedFileLogDevice>,
@@ -189,7 +312,20 @@ impl LogDevice for CrashWal {
     fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
         match self.point.as_str() {
             "before" => exit(42),
-            "partial" => {
+            "partial" | "seal" => {
+                self.inner.append(&bytes[..bytes.len() / 2])?;
+                exit(42);
+            }
+            "installed" => {
+                self.inner.append(bytes)?;
+                exit(42);
+            }
+            "partial-outcome"
+                if matches!(
+                    parse_log_prefix(bytes).0.as_slice(),
+                    [LogRecord::ResidentOutcome { .. }]
+                ) =>
+            {
                 self.inner.append(&bytes[..bytes.len() / 2])?;
                 exit(42);
             }
@@ -212,7 +348,7 @@ fn crash_child() {
         return;
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
-    let store = StoreDirectory::open(Path::new(&path), None).unwrap();
+    let store = reacquire(Path::new(&path));
     let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
     let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
     let replay = redo::Replay::read(&wal, &undo).unwrap();
@@ -224,6 +360,7 @@ fn crash_child() {
         point: point.clone(),
     };
     let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+    assert_ne!(point, "seal", "expected an abort seal during recovery");
     if db.snapshot().cut().get() == 0 {
         seed(&db);
     } else {
@@ -246,7 +383,14 @@ fn crash(path: &Path, point: &str) {
 #[test]
 fn process_loss_resolves_creation_and_updates_as_one_decision() {
     for seeded in [false, true] {
-        for point in ["before", "partial", "durable", "ack"] {
+        for point in [
+            "before",
+            "partial",
+            "installed",
+            "partial-outcome",
+            "durable",
+            "ack",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let db = ResidentDatabase::create(dir.path()).unwrap();
             if seeded {
@@ -255,9 +399,15 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             drop(db);
             crash(dir.path(), point);
             crash(dir.path(), "replay");
-            let db = ResidentDatabase::open(dir.path()).unwrap();
+            let db = reopen(dir.path()).unwrap();
             let cut = u64::from(seeded) + u64::from(matches!(point, "durable" | "ack"));
             let view = db.snapshot();
+            if matches!(point, "installed" | "partial-outcome") {
+                assert_eq!(
+                    db.statuses.status(TxnId::new(cut + 1)).unwrap(),
+                    Some(TransactionStatus::Aborted)
+                );
+            }
             assert_eq!(view.cut().get(), cut);
             for id in [ROWS, INDEX] {
                 assert_eq!(
@@ -281,7 +431,7 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             }
             db.commit(&[put(ROWS, b"after", b"ok")]).unwrap();
             drop(db);
-            let db = ResidentDatabase::open(dir.path()).unwrap();
+            let db = reopen(dir.path()).unwrap();
             assert_eq!(db.snapshot().cut().get(), cut + 1);
             assert_eq!(
                 db.snapshot().lookup(ROWS, b"after").unwrap(),
@@ -289,6 +439,34 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             );
         }
     }
+}
+
+#[test]
+fn interrupted_abort_seal_retries_without_growing_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    drop(db);
+    crash(dir.path(), "installed");
+    let path = dir.path().join("wal/wal-00000000.seg");
+    crash(dir.path(), "seal");
+    let interrupted = fs::read(&path).unwrap();
+    crash(dir.path(), "seal");
+    assert_eq!(fs::read(&path).unwrap(), interrupted);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(db.snapshot().cut().get(), 1);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    update(&db);
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(db.snapshot().cut().get(), 2);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"new".to_vec())
+    );
 }
 
 #[test]
@@ -303,39 +481,67 @@ fn repeated_predecision_loss_reuses_the_same_history_space() {
     for _ in 0..3 {
         crash(dir.path(), "partial");
         assert!(len() > original);
-        let db = ResidentDatabase::open(dir.path()).unwrap();
+        let db = reopen(dir.path()).unwrap();
         assert_eq!(len(), original);
         assert_eq!(db.snapshot().cut().get(), 1);
     }
-    let db = ResidentDatabase::open(dir.path()).unwrap();
+    let db = reopen(dir.path()).unwrap();
     update(&db);
     drop(db);
-    let reopened = ResidentDatabase::open(dir.path()).unwrap();
+    let reopened = reopen(dir.path()).unwrap();
     assert_eq!(reopened.snapshot().cut().get(), 2);
     assert!(len() > original);
 }
 
 #[test]
-fn checksummed_decision_from_another_store_is_not_adopted() {
+fn checksummed_installation_from_another_store_is_not_adopted() {
     let source = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(source.path()).unwrap();
     seed(&db);
     drop(db);
-    let root = StoreDirectory::open(source.path(), None).unwrap();
+    let root = reacquire(source.path());
     let wal = SegmentedFileLogDevice::open(&root, CONFIG).unwrap();
-    let (_, decision) = wal.recover_records().unwrap().pop().unwrap();
+    let (_, installation) = wal.recover_records().unwrap().remove(1);
     let dest = tempfile::tempdir().unwrap();
     drop(ResidentDatabase::create(dest.path()).unwrap());
     {
-        let root = StoreDirectory::open(dest.path(), None).unwrap();
+        let root = reacquire(dest.path());
         let wal = SegmentedFileLogDevice::open(&root, CONFIG).unwrap();
-        wal.sync_through(wal.append(&decision.to_bytes().unwrap()).unwrap())
+        wal.sync_through(wal.append(&installation.to_bytes().unwrap()).unwrap())
             .unwrap();
     }
     assert!(matches!(
-        ResidentDatabase::open(dest.path()),
+        reopen(dest.path()),
         Err(ResidentError::Invalid("wrong store or format"))
     ));
+}
+
+#[test]
+fn missing_interior_outcome_or_wrong_digest_is_not_a_clean_abort() {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ResidentDatabase::create(dir.path()).unwrap();
+        seed(&db);
+        update(&db);
+        drop(db);
+        let path = dir.path().join("wal/wal-00000000.seg");
+        let bytes = fs::read(&path).unwrap();
+        let (header, body) = bytes.split_at(crate::vnext::segment_log::WAL_HEADER_BYTES);
+        let (mut records, status) = parse_log_prefix(body);
+        assert_eq!(status, LogParseStatus::Complete);
+        if missing {
+            records.remove(2);
+        } else if let LogRecord::ResidentOutcome { digest, .. } = &mut records[2] {
+            *digest ^= 1;
+        }
+        let mut edited = header.to_vec();
+        for record in records {
+            edited.extend(record.to_bytes().unwrap());
+        }
+        fs::write(&path, &edited).unwrap();
+        assert!(matches!(reopen(dir.path()), Err(ResidentError::Invalid(_))));
+        assert_eq!(fs::read(path).unwrap(), edited);
+    }
 }
 
 #[test]
@@ -361,6 +567,18 @@ fn damaged_decision_or_missing_history_fails_closed() {
                 .set_len(len)
                 .unwrap();
         }
-        assert!(ResidentDatabase::open(dir.path()).is_err());
+        let error = reopen(dir.path())
+            .err()
+            .expect("damage must prevent admission");
+        if damage_wal {
+            assert!(
+                matches!(error, ResidentError::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+            );
+        } else {
+            assert!(matches!(
+                error,
+                ResidentError::Invalid("missing installation undo")
+            ));
+        }
     }
 }

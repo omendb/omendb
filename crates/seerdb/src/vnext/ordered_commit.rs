@@ -126,12 +126,15 @@ impl<'a> OrderedCommitCoordinator<'a> {
         self.commit_with_images(transaction, buffer, trees, || Ok(None))
     }
 
-    pub(super) fn commit_with_images(
+    pub(super) fn commit_with_images<'cancel>(
         &self,
         transaction: &mut Transaction,
         buffer: &BufferPool,
         trees: &[&BTreeObject],
-        capture: impl FnOnce() -> Result<Option<Vec<u8>>, OrderedCommitError>,
+        capture: impl FnOnce() -> Result<
+            Option<(Vec<u8>, &'cancel std::sync::atomic::AtomicBool)>,
+            OrderedCommitError,
+        >,
     ) -> Result<CommitPosition, OrderedCommitError> {
         self.ensure_open()?;
         let _runtime_admission = self.runtime_admission.admit_commit()?;
@@ -199,10 +202,35 @@ impl<'a> OrderedCommitCoordinator<'a> {
             }
         }
 
-        let images = if resident.is_some() { capture()? } else { None };
+        let digest = if resident.is_some()
+            && let Some((images, cancel)) = capture()?
+        {
+            let owner = responsibility.transaction.id();
+            let digest = crc32c::crc32c(&images);
+            self.appender
+                .append_resident_frame(super::LogRecord::ResidentInstall { owner, images })?;
+            // Last cancellation point. A complete installation retains its
+            // topology, even if the outcome frame is lost before sync.
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let end =
+                    self.appender
+                        .append_resident_frame(super::LogRecord::ResidentOutcome {
+                            owner,
+                            commit: None,
+                            digest,
+                        })?;
+                self.appender.sync_through(end)?;
+                self.abort(responsibility.transaction)?;
+                responsibility.resolved = true;
+                return Err(OrderedCommitError::Cancelled);
+            }
+            Some(digest)
+        } else {
+            None
+        };
         let ticket = match self
             .appender
-            .append_decision(responsibility.transaction, images)
+            .append_decision(responsibility.transaction, digest)
         {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -395,6 +423,8 @@ fn prepare_failure_requires_fence(error: &OrderedMvccInstallError) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrderedCommitError {
+    #[error("resident installation cancelled before commit")]
+    Cancelled,
     #[error("ordered commit coordinator is fenced until recovery/reopen")]
     Fenced,
     #[error("ordered commit requires an active transaction, found {0:?}")]

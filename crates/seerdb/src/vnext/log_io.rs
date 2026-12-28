@@ -76,12 +76,17 @@ impl PreparedLogBatch {
     pub(super) fn resident(
         txn_id: TxnId,
         csn: CommitSeq,
-        images: Vec<u8>,
+        digest: u32,
     ) -> Result<Self, LogEncodeError> {
         Ok(Self {
             txn_id,
             csn,
-            bytes: LogRecord::Resident { csn, images }.to_bytes()?,
+            bytes: LogRecord::ResidentOutcome {
+                owner: txn_id,
+                commit: Some(csn),
+                digest,
+            }
+            .to_bytes()?,
         })
     }
 
@@ -202,19 +207,23 @@ impl DurableLog {
 
     /// Append one already-prepared transaction without forcing durability.
     pub fn append(&self, batch: &PreparedLogBatch) -> Result<AppendTicket, DurableLogError> {
+        let decision_lsn = self.append_frame(batch.as_bytes())?;
+        Ok(AppendTicket {
+            txn_id: batch.txn_id(),
+            csn: batch.csn(),
+            decision_lsn,
+        })
+    }
+
+    pub(super) fn append_frame(&self, bytes: &[u8]) -> Result<Lsn, DurableLogError> {
         let _operation = self.lock_operation()?;
         self.ensure_open()?;
-        let decision_lsn = self.device.append(batch.as_bytes()).map_err(|source| {
+        self.device.append(bytes).map_err(|source| {
             self.fenced.store(true, Ordering::Release);
             DurableLogError::Io {
                 operation: LogIoOperation::Append,
                 source,
             }
-        })?;
-        Ok(AppendTicket {
-            txn_id: batch.txn_id(),
-            csn: batch.csn(),
-            decision_lsn,
         })
     }
 

@@ -52,10 +52,22 @@ impl CommitAppender {
         self.append_decision(transaction, None)
     }
 
+    /// Serialized by the resident writer grant. Preparations and aborts
+    /// share the decision log's I/O fence but consume no commit sequence.
+    pub(super) fn append_resident_frame(
+        &self,
+        frame: super::LogRecord,
+    ) -> Result<Lsn, CommitAppendError> {
+        let bytes = frame.to_bytes()?;
+        self.log
+            .append_frame(&bytes)
+            .map_err(CommitAppendError::PhysicalAppend)
+    }
+
     pub(super) fn append_decision(
         &self,
         transaction: &mut Transaction,
-        images: Option<Vec<u8>>,
+        installation_digest: Option<u32>,
     ) -> Result<AppendTicket, CommitAppendError> {
         if transaction.phase() != TransactionPhase::Validating {
             return Err(CommitAppendError::WrongPhase(transaction.phase()));
@@ -75,13 +87,8 @@ impl CommitAppender {
 
         // This is deliberately before `mark_prepared`: oversized/encoding
         // failures remain cleanly abortable and consume neither CSN nor WAL.
-        let batch = match images {
-            Some(images) => {
-                if transaction.id().get() != raw_csn {
-                    return Err(CommitAppendError::ResidentSequenceMismatch);
-                }
-                PreparedLogBatch::resident(transaction.id(), csn, images)?
-            }
+        let batch = match installation_digest {
+            Some(digest) => PreparedLogBatch::resident(transaction.id(), csn, digest)?,
             None => PreparedLogBatch::for_commit(transaction.id(), csn, transaction.mutations())?,
         };
         transaction.mark_prepared(csn)?;
@@ -145,8 +152,8 @@ impl CommitAppender {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommitAppendError {
-    #[error("resident owner does not match the next single-writer decision")]
-    ResidentSequenceMismatch,
+    #[error("resident WAL append failed: {0}")]
+    PhysicalAppend(DurableLogError),
     #[error("commit append requires a validating transaction, found {0:?}")]
     WrongPhase(TransactionPhase),
     #[error("commit append lane is poisoned")]

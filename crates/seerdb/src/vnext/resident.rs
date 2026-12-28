@@ -1,9 +1,8 @@
 //! Bounded, single-installer store for qualifying resident physical replay.
 //!
-//! The first write creates an authoritative object; creation and all page
-//! changes share one checksummed decision. There is no page writeback, log
-//! recycling, object deletion or user-visible prepared transaction. A lost
-//! installer cannot have contributed pages to another writer's decision.
+//! Structural edits survive their installer. The first committed write
+//! publishes each object's logical existence. There is no page writeback,
+//! log recycling, object deletion or user-visible prepared transaction.
 
 mod redo;
 #[cfg(test)]
@@ -14,13 +13,14 @@ use durable_fs::SyncClass;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 const FRAMES: usize = 512;
 const PAGE_BYTES: usize = 512;
 const OBJECTS: usize = 32;
 const MAX_WRITES: usize = 32;
-const MAX_COMMITS: u64 = 128;
+const MAX_INSTALLS: u64 = 128;
 const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
     segment_bytes: 64 * 1024 * 1024,
     sync_class: SyncClass::KernelBarrier,
@@ -28,7 +28,9 @@ const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentError {
-    #[error("resident transaction exceeds object, record or decision limits")]
+    #[error("resident transaction cancelled before commit")]
+    Cancelled,
+    #[error("resident transaction exceeds object, record or installation limits")]
     Limit,
     #[error("resident writer is busy")]
     Busy,
@@ -64,12 +66,17 @@ pub struct ResidentWrite<'a> {
 }
 
 struct Object {
-    created: CommitSeq,
+    creator: AtomicU64,
     tree: BTreeObject,
 }
 
 type Directory = [OnceLock<Object>; OBJECTS];
 type Versions = HashMap<PageKey, FrameVersion>;
+
+struct Writer {
+    last_owner: u64,
+    versions: Versions,
+}
 
 fn descriptor(id: StorageObjectId) -> StorageObjectDescriptor {
     StorageObjectDescriptor::new(id, ObjectAuthority::Authoritative)
@@ -87,7 +94,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 pub struct ResidentDatabase {
     buffer: BufferPool,
     objects: Directory,
-    writer: Mutex<Versions>,
+    writer: Mutex<Writer>,
     undo: UndoStore,
     appender: CommitAppender,
     statuses: TransactionStatusTable,
@@ -117,22 +124,27 @@ impl ResidentDatabase {
     fn assemble(
         mut undo: UndoStore,
         wal: Arc<dyn LogDevice>,
-        replay: redo::Replay,
+        mut replay: redo::Replay,
     ) -> Result<Self, ResidentError> {
         let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
         let objects = std::array::from_fn(|_| OnceLock::new());
         let mut versions = HashMap::new();
         let cut = replay.cut;
-        let retained = replay.install(&buffer, &objects, &mut versions)?;
-        undo.trim_resident_tail(retained)?;
         let statuses = TransactionStatusTable::new();
-        for id in 1..=cut.get() {
-            statuses.recover_committed(TxnId::new(id), CommitSeq::new(id))?;
+        let last_owner = replay.restore_owners(&statuses)?;
+        let seal = replay.seal.take();
+        let retained = replay.install(&buffer, &objects, &mut versions)?;
+        if let Some(outcome) = seal {
+            wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
+        undo.trim_resident_tail(retained)?;
         Ok(Self {
             buffer,
             objects,
-            writer: Mutex::new(versions),
+            writer: Mutex::new(Writer {
+                last_owner,
+                versions,
+            }),
             undo,
             appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
             statuses,
@@ -143,24 +155,32 @@ impl ResidentDatabase {
     }
 
     /// Accept 1–32 writes; first use creates an object in this decision.
-    /// At most 128 decisions fit this format. Preflight refusals leave the
-    /// store writable. Once shared state is
-    /// touched, failure requires reopen: no later frame may inherit a loser's
-    /// edits or reuse its installation identity in this process.
+    /// At most 128 installations (including durable losers) fit this format.
     pub fn commit(&self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
-        let mut versions = self.writer.try_lock().map_err(|error| match error {
+        self.commit_cancellable(writes, &AtomicBool::new(false))
+    }
+
+    /// Check cancellation at admission and after physical installation. Once
+    /// decision submission begins, cancellation cannot revoke a commit.
+    pub fn commit_cancellable(
+        &self,
+        writes: &[ResidentWrite<'_>],
+        cancel: &AtomicBool,
+    ) -> Result<CommitPosition, ResidentError> {
+        let mut writer = self.writer.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => ResidentError::Busy,
             TryLockError::Poisoned(_) => ResidentError::Fenced,
         })?;
         self.admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        let next = self.frontier.snapshot().get() + 1;
-        if writes.is_empty() || writes.len() > MAX_WRITES || next > MAX_COMMITS {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ResidentError::Cancelled);
+        }
+        let next = writer.last_owner + 1;
+        if writes.is_empty() || writes.len() > MAX_WRITES || next > MAX_INSTALLS {
             return Err(ResidentError::Limit);
         }
-        // IDs are never handed out before publication. With one writer and no
-        // surviving undecided pages, the next decision is also its owner ID.
         let owner = TxnId::new(next);
         let mut create = [false; OBJECTS];
         for write in writes {
@@ -179,9 +199,10 @@ impl ResidentDatabase {
         }
         let roots = create.iter().filter(|&&new| new).count();
         self.buffer.check_resident_capacity(writes.len(), roots)?;
+        writer.last_owner = next;
         let mut attempt = Installation {
             db: self,
-            published: false,
+            resolved: false,
         };
         let coordinator = OrderedCommitCoordinator::new(
             &self.admission,
@@ -195,11 +216,16 @@ impl ResidentDatabase {
         for write in writes {
             let object = descriptor(write.object);
             let entry = &self.objects[slot(write.object)?];
-            if entry.get().is_none() {
+            if let Some(obj) = entry.get() {
+                let previous = TxnId::new(obj.creator.load(Ordering::Acquire));
+                if self.statuses.status(previous)? == Some(TransactionStatus::Aborted) {
+                    obj.creator.store(next, Ordering::Release);
+                }
+            } else {
                 let tree = BTreeObject::create(object, &self.buffer)?;
                 entry
                     .set(Object {
-                        created: CommitSeq::new(next),
+                        creator: AtomicU64::new(next),
                         tree,
                     })
                     .map_err(|_| ResidentError::Fenced)?;
@@ -216,11 +242,20 @@ impl ResidentDatabase {
             .filter_map(OnceLock::get)
             .map(|obj| &obj.tree)
             .collect();
-        let position = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, || {
-            redo::capture(self, &mut versions).map(Some)
-        })?;
-        attempt.published = true;
-        Ok(position)
+        let result = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, || {
+            Ok(Some((redo::capture(self, &mut writer.versions)?, cancel)))
+        });
+        match result {
+            Ok(position) => {
+                attempt.resolved = true;
+                Ok(position)
+            }
+            Err(OrderedCommitError::Cancelled) => {
+                attempt.resolved = true;
+                Err(ResidentError::Cancelled)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
@@ -233,12 +268,12 @@ impl ResidentDatabase {
 
 struct Installation<'a> {
     db: &'a ResidentDatabase,
-    published: bool,
+    resolved: bool,
 }
 
 impl Drop for Installation<'_> {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.resolved {
             self.db.admission.require_recovery();
             self.db.frontier.require_recovery();
         }
@@ -261,9 +296,19 @@ impl ResidentSnapshot<'_> {
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        Ok(self.db.objects[slot(id)?]
-            .get()
-            .filter(|obj| obj.created <= self.cut))
+        let Some(obj) = self.db.objects[slot(id)?].get() else {
+            return Ok(None);
+        };
+        Ok(self.creation(obj)?.map(|_| obj))
+    }
+
+    fn creation(&self, obj: &Object) -> Result<Option<CommitSeq>, ResidentError> {
+        let owner = TxnId::new(obj.creator.load(Ordering::Acquire));
+        match self.db.statuses.status(owner)? {
+            Some(TransactionStatus::Committed(csn)) if csn <= self.cut => Ok(Some(csn)),
+            Some(_) => Ok(None),
+            None => Err(ResidentError::Invalid("missing object owner")),
+        }
     }
 
     fn reader(&self) -> OrderedMvccReader<'_> {
@@ -271,7 +316,7 @@ impl ResidentSnapshot<'_> {
     }
 
     pub fn created_at(&self, id: StorageObjectId) -> Result<Option<CommitSeq>, ResidentError> {
-        Ok(self.object(id)?.map(|obj| obj.created))
+        self.object(id)?.map_or(Ok(None), |obj| self.creation(obj))
     }
 
     pub fn lookup(&self, id: StorageObjectId, key: &[u8]) -> Result<MvccLookup, ResidentError> {
