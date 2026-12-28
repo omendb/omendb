@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 // Fixed format: authoritative v4 inline trees, 512-byte pages, no reuse.
 // Even the largest legal history fits segment zero; rotation is not recovery.
-const FORMAT: &[u8] = b"RDB2";
+const FORMAT: &[u8] = b"RDB3";
 const MAX_PAIR: u64 = 64 + 36 + OBJECTS as u64 * 32 + FRAMES as u64 * (16 + PAGE_BYTES as u64);
 const _: () = assert!(
     (MAX_INSTALLS + 1) * MAX_PAIR + (crate::vnext::segment_log::WAL_HEADER_BYTES as u64)
@@ -28,7 +28,7 @@ pub(super) fn base(store: StoreIncarnation) -> LogRecord {
 
 pub(super) fn capture(
     db: &ResidentDatabase,
-    versions: &mut Versions,
+    writer: &mut Writer,
 ) -> Result<Vec<u8>, OrderedCommitError> {
     let mut out = header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
@@ -54,7 +54,8 @@ pub(super) fn capture(
             let key = PageKey::new(id, PageId::new(page));
             let guard = db.buffer.pin(key)?;
             let version = guard.stable_version()?;
-            if versions.insert(key, version) != Some(version) {
+            if writer.versions.insert(key, version) != Some(version) {
+                writer.changed.push(key);
                 out.extend_from_slice(&id.get().to_le_bytes());
                 out.extend_from_slice(&page.to_le_bytes());
                 out.extend_from_slice(guard.read()?.as_ref());
@@ -68,8 +69,8 @@ pub(super) fn capture(
 pub(super) struct Replay {
     pub(super) cut: CommitSeq,
     undo: u64,
-    objects: BTreeMap<StorageObjectId, (TxnId, ObjectMetadata)>,
-    outcomes: Vec<Option<CommitSeq>>,
+    objects: BTreeMap<StorageObjectId, (u64, ObjectMetadata)>,
+    pub(super) last_owner: u64,
     pub(super) seal: Option<LogRecord>,
     pages: BTreeMap<PageKey, Vec<u8>>,
 }
@@ -88,19 +89,22 @@ impl Replay {
         wal: &SegmentedFileLogDevice,
         undo: &UndoStore,
     ) -> Result<Self, ResidentError> {
-        let mut records = wal.recover_records()?.into_iter();
-        let (mut end, first) = records.next().ok_or(Invalid("missing empty base"))?;
+        let mut records = wal.resident_records()?;
+        let (mut end, first) = records
+            .next()
+            .transpose()?
+            .ok_or(Invalid("missing empty base"))?;
         if end.segment() != 0 || first != base(wal.store()) {
             return Err(Invalid("wrong base or format"));
         }
         let mut state = Self::default();
         let expected = header(wal.store());
-        while let Some((lsn, record)) = records.next() {
+        while let Some((lsn, record)) = records.next().transpose()? {
             let LogRecord::ResidentInstall { owner, images } = record else {
                 return Err(Invalid("expected resident installation"));
             };
             if lsn.segment() != 0
-                || owner.get() != state.outcomes.len() as u64 + 1
+                || owner.get() != state.last_owner + 1
                 || owner.get() > MAX_INSTALLS
             {
                 return Err(Invalid("noncontiguous installation history"));
@@ -108,9 +112,9 @@ impl Replay {
             let input = images
                 .strip_prefix(expected.as_slice())
                 .ok_or(Invalid("wrong store or format"))?;
-            state.apply(owner, input)?;
+            state.last_owner = owner.get();
             let digest = crc32c::crc32c(&images);
-            let Some((outcome_lsn, outcome)) = records.next() else {
+            let Some((outcome_lsn, outcome)) = records.next().transpose()? else {
                 // Only the terminal installation can lack its outcome. Seal
                 // it as a loser after graph validation, before admitting writes.
                 state.seal = Some(LogRecord::ResidentOutcome {
@@ -118,7 +122,7 @@ impl Replay {
                     commit: None,
                     digest,
                 });
-                state.outcomes.push(None);
+                state.apply(owner, None, input, undo)?;
                 end = lsn;
                 break;
             };
@@ -133,37 +137,26 @@ impl Replay {
             if outcome_lsn.segment() != 0 || actual != owner || actual_digest != digest {
                 return Err(Invalid("outcome does not match installation"));
             }
+            if commit.is_some_and(|csn| csn.get() != state.cut.get() + 1) {
+                return Err(Invalid("noncontiguous decision history"));
+            }
+            state.apply(owner, commit, input, undo)?;
             if let Some(csn) = commit {
-                if csn.get() != state.cut.get() + 1 {
-                    return Err(Invalid("noncontiguous decision history"));
-                }
                 state.cut = csn;
             }
-            state.outcomes.push(commit);
             end = outcome_lsn;
-        }
-        if state.undo > undo.durable_version().map_or(0, VersionId::get) {
-            return Err(Invalid("missing installation undo"));
         }
         wal.sync_through(end)?;
         Ok(state)
     }
 
-    pub(super) fn restore_owners(
-        &self,
-        statuses: &TransactionStatusTable,
-    ) -> Result<u64, ResidentError> {
-        for (index, outcome) in self.outcomes.iter().enumerate() {
-            let owner = TxnId::new(index as u64 + 1);
-            match outcome {
-                Some(csn) => statuses.recover_committed(owner, *csn)?,
-                None => statuses.recover_aborted(owner)?,
-            }
-        }
-        Ok(self.outcomes.len() as u64)
-    }
-
-    fn apply(&mut self, owner: TxnId, mut input: &[u8]) -> Result<(), ResidentError> {
+    fn apply(
+        &mut self,
+        owner: TxnId,
+        commit: Option<CommitSeq>,
+        mut input: &[u8],
+        history: &UndoStore,
+    ) -> Result<(), ResidentError> {
         let undo = number(&mut input)?;
         let count = number(&mut input)?;
         if !(self.undo..=self.undo + MAX_WRITES as u64).contains(&undo)
@@ -171,11 +164,25 @@ impl Replay {
         {
             return Err(Invalid("invalid recovery bounds"));
         }
+        if undo > history.durable_version().map_or(0, VersionId::get) {
+            return Err(Invalid("missing installation undo"));
+        }
+        // Every predecessor must already be independent of the live table.
+        for version in self.undo + 1..=undo {
+            let record = history.get(VersionId::new(version))?;
+            if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
+                || !record
+                    .install_identity()
+                    .is_some_and(|id| id.txn_id() < owner)
+            {
+                return Err(Invalid("invalid resident history owner"));
+            }
+        }
         let mut total = 0;
         let mut previous = StorageObjectId::new(0);
         for _ in 0..count {
             let id = StorageObjectId::new(number(&mut input)?);
-            let creator = TxnId::new(number(&mut input)?);
+            let creator = number(&mut input)?;
             let root = PageId::new(number(&mut input)?);
             let next = PageId::new(number(&mut input)?);
             if id <= previous || slot(id).is_err() || root >= next || next.get() > FRAMES as u64 {
@@ -183,18 +190,20 @@ impl Replay {
             }
             previous = id;
             total += next.get();
-            match self
-                .objects
-                .insert(id, (creator, ObjectMetadata::new(root, next)))
-            {
-                None if creator == owner => {}
+            let pending = creator == (PENDING | owner.get());
+            match self.objects.get(&id) {
+                None if pending => {}
                 Some((old, meta))
-                    if next >= meta.next_page()
-                        && (creator == old
-                            || (creator == owner
-                                && self.outcomes[old.get() as usize - 1].is_none())) => {}
+                    if next >= meta.next_page() && (creator == *old || (*old == 0 && pending)) => {}
                 _ => return Err(Invalid("object identity or allocation regressed")),
             }
+            let created = if pending {
+                commit.map_or(0, CommitSeq::get)
+            } else {
+                creator
+            };
+            self.objects
+                .insert(id, (created, ObjectMetadata::new(root, next)));
         }
         if self.objects.len() as u64 != count || total > FRAMES as u64 || input.is_empty() {
             return Err(Invalid("missing object or invalid page count"));
@@ -214,7 +223,9 @@ impl Replay {
             let bytes = input
                 .split_off(..PAGE_BYTES)
                 .ok_or(Invalid("short image"))?;
-            self.pages.insert(key, bytes.to_vec());
+            let resolved = BTreeObject::resolve_resident(page, bytes, owner, commit, self.cut)?;
+            self.pages
+                .insert(key, resolved.unwrap_or_else(|| bytes.to_vec()));
             last = Some(key);
         }
         if self.pages.len() as u64 != total {
@@ -236,10 +247,11 @@ impl Replay {
         }
         for (id, (creator, meta)) in self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;
-            tree.validate_resident(buffer, &self.outcomes, creator, self.undo)?;
+            let created = (creator != 0).then_some(CommitSeq::new(creator));
+            tree.validate_resident(buffer, created, self.cut, self.undo)?;
             objects[slot(id)?]
                 .set(Object {
-                    creator: AtomicU64::new(creator.get()),
+                    creator: AtomicU64::new(creator),
                     tree,
                 })
                 .map_err(|_| Invalid("duplicate object"))?;

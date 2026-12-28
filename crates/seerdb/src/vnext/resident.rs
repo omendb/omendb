@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
 
 const FRAMES: usize = 512;
 const PAGE_BYTES: usize = 512;
@@ -65,6 +65,11 @@ pub struct ResidentWrite<'a> {
     pub value: Option<&'a [u8]>,
 }
 
+// Directory words are zero for a failed creation, tagged for an installer,
+// and otherwise the first committed creation CSN.
+const PENDING: u64 = 1 << 63;
+const _: () = assert!(MAX_INSTALLS < PENDING);
+
 struct Object {
     creator: AtomicU64,
     tree: BTreeObject,
@@ -76,6 +81,9 @@ type Versions = HashMap<PageKey, FrameVersion>;
 struct Writer {
     last_owner: u64,
     versions: Versions,
+    // Preallocated before admission. With one writer, final changed pages
+    // include every split destination and no move can race list closure.
+    changed: Vec<PageKey>,
 }
 
 fn descriptor(id: StorageObjectId) -> StorageObjectDescriptor {
@@ -95,6 +103,7 @@ pub struct ResidentDatabase {
     buffer: BufferPool,
     objects: Directory,
     writer: Mutex<Writer>,
+    copies: RwLock<()>,
     undo: UndoStore,
     appender: CommitAppender,
     statuses: TransactionStatusTable,
@@ -131,7 +140,7 @@ impl ResidentDatabase {
         let mut versions = HashMap::new();
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
-        let last_owner = replay.restore_owners(&statuses)?;
+        let last_owner = replay.last_owner;
         let seal = replay.seal.take();
         let retained = replay.install(&buffer, &objects, &mut versions)?;
         if let Some(outcome) = seal {
@@ -144,7 +153,9 @@ impl ResidentDatabase {
             writer: Mutex::new(Writer {
                 last_owner,
                 versions,
+                changed: Vec::with_capacity(FRAMES),
             }),
+            copies: RwLock::new(()),
             undo,
             appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
             statuses,
@@ -152,6 +163,43 @@ impl ResidentDatabase {
             intents: WriteIntentTable::new(),
             admission: RuntimeAdmission::new(),
         })
+    }
+
+    // Drain before any new writer can move a head or copy it to undo.
+    // Readers that copied an unresolved record must finish resolving it first.
+    fn drain(&self, writer: &mut Writer) -> Result<(), ResidentError> {
+        if writer.changed.is_empty() {
+            return Ok(());
+        }
+        let owner = TxnId::new(writer.last_owner);
+        let commit = match self.statuses.status(owner)? {
+            Some(TransactionStatus::Committed(csn)) => Some(csn),
+            Some(TransactionStatus::Aborted) => None,
+            _ => return Err(ResidentError::Invalid("missing terminal owner")),
+        };
+        let prior_cut =
+            CommitSeq::new(self.frontier.snapshot().get() - u64::from(commit.is_some()));
+        for key in writer.changed.drain(..) {
+            let page = self.buffer.pin(key)?;
+            let resolved =
+                BTreeObject::resolve_resident(key.page(), &page.read()?, owner, commit, prior_cut)?;
+            if let Some(bytes) = resolved {
+                page.write()?.copy_from_slice(&bytes);
+                // Replay performs the identical rewrite; it is not a new delta.
+                writer.versions.insert(key, page.stable_version()?);
+            }
+        }
+        for obj in self.objects.iter().filter_map(OnceLock::get) {
+            if obj.creator.load(Ordering::Acquire) == (PENDING | owner.get()) {
+                obj.creator
+                    .store(commit.map_or(0, CommitSeq::get), Ordering::Release);
+            }
+        }
+        // All new copies are terminal now. Quiesce only to retire the
+        // status; readers may run throughout the page rewrites above.
+        let _exclusive = self.copies.write().map_err(|_| ResidentError::Fenced)?;
+        self.statuses.retire_terminal(owner)?;
+        Ok(())
     }
 
     /// Accept 1–32 writes; first use creates an object in this decision.
@@ -199,11 +247,12 @@ impl ResidentDatabase {
         }
         let roots = create.iter().filter(|&&new| new).count();
         self.buffer.check_resident_capacity(writes.len(), roots)?;
-        writer.last_owner = next;
         let mut attempt = Installation {
             db: self,
             resolved: false,
         };
+        self.drain(&mut writer)?;
+        writer.last_owner = next;
         let coordinator = OrderedCommitCoordinator::new(
             &self.admission,
             &self.appender,
@@ -217,15 +266,14 @@ impl ResidentDatabase {
             let object = descriptor(write.object);
             let entry = &self.objects[slot(write.object)?];
             if let Some(obj) = entry.get() {
-                let previous = TxnId::new(obj.creator.load(Ordering::Acquire));
-                if self.statuses.status(previous)? == Some(TransactionStatus::Aborted) {
-                    obj.creator.store(next, Ordering::Release);
+                if obj.creator.load(Ordering::Acquire) == 0 {
+                    obj.creator.store(PENDING | next, Ordering::Release);
                 }
             } else {
                 let tree = BTreeObject::create(object, &self.buffer)?;
                 entry
                     .set(Object {
-                        creator: AtomicU64::new(next),
+                        creator: AtomicU64::new(PENDING | next),
                         tree,
                     })
                     .map_err(|_| ResidentError::Fenced)?;
@@ -243,7 +291,7 @@ impl ResidentDatabase {
             .map(|obj| &obj.tree)
             .collect();
         let result = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, || {
-            Ok(Some((redo::capture(self, &mut writer.versions)?, cancel)))
+            Ok(Some((redo::capture(self, &mut writer)?, cancel)))
         });
         match result {
             Ok(position) => {
@@ -303,7 +351,11 @@ impl ResidentSnapshot<'_> {
     }
 
     fn creation(&self, obj: &Object) -> Result<Option<CommitSeq>, ResidentError> {
-        let owner = TxnId::new(obj.creator.load(Ordering::Acquire));
+        let word = obj.creator.load(Ordering::Acquire);
+        if word & PENDING == 0 {
+            return Ok((word != 0 && word <= self.cut.get()).then_some(CommitSeq::new(word)));
+        }
+        let owner = TxnId::new(word & !PENDING);
         match self.db.statuses.status(owner)? {
             Some(TransactionStatus::Committed(csn)) if csn <= self.cut => Ok(Some(csn)),
             Some(_) => Ok(None),
@@ -311,15 +363,21 @@ impl ResidentSnapshot<'_> {
         }
     }
 
+    fn protect(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ResidentError> {
+        self.db.copies.read().map_err(|_| ResidentError::Fenced)
+    }
+
     fn reader(&self) -> OrderedMvccReader<'_> {
         OrderedMvccReader::new(&self.db.admission, &self.db.statuses, &self.db.undo)
     }
 
     pub fn created_at(&self, id: StorageObjectId) -> Result<Option<CommitSeq>, ResidentError> {
+        let _copies = self.protect()?;
         self.object(id)?.map_or(Ok(None), |obj| self.creation(obj))
     }
 
     pub fn lookup(&self, id: StorageObjectId, key: &[u8]) -> Result<MvccLookup, ResidentError> {
+        let _copies = self.protect()?;
         let Some(Object { tree, .. }) = self.object(id)? else {
             return Ok(MvccLookup::NotFound);
         };
@@ -334,13 +392,17 @@ impl ResidentSnapshot<'_> {
         start: &[u8],
         end: &[u8],
     ) -> Result<OrderedKeyValueBatch, ResidentError> {
-        let Some(Object { tree, .. }) = self.object(id)? else {
+        let Some(Object { tree, .. }) = ({
+            let _copies = self.protect()?;
+            self.object(id)?
+        }) else {
             return Ok(Vec::new());
         };
         let reader = self.reader();
         let mut cursor = reader.range_cursor(tree, start, end, None, self.cut);
         let mut rows = Vec::new();
         while !cursor.is_done() {
+            let _copies = self.protect()?;
             rows.extend(cursor.next_batch(&reader, tree, &self.db.buffer, 64)?);
         }
         Ok(rows)

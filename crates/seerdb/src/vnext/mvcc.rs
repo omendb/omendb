@@ -17,6 +17,7 @@ const RECORD_VERSION: u8 = 2;
 const RECORD_HEADER_SIZE: usize = 40;
 const OWNER_TRANSACTION: u8 = 1;
 const OWNER_FROZEN: u8 = 2;
+const OWNER_ABORTED: u8 = 3;
 const VALUE_INLINE: u8 = 1;
 const VALUE_TOMBSTONE: u8 = 2;
 const STATUS_SHARDS: usize = 64;
@@ -26,6 +27,8 @@ const STATUS_SHARDS: usize = 64;
 pub enum RecordOwner {
     Transaction(TxnId),
     Frozen(CommitSeq),
+    /// Terminal loser. Retain installation identity, never consult live status.
+    Aborted(TxnId),
 }
 
 /// Stable identity of one transaction's canonical final effect for a logical
@@ -150,6 +153,7 @@ impl MvccRecord {
         let (owner_kind, owner_id) = match self.owner {
             RecordOwner::Transaction(txn) => (OWNER_TRANSACTION, txn.get()),
             RecordOwner::Frozen(csn) => (OWNER_FROZEN, csn.get()),
+            RecordOwner::Aborted(txn) => (OWNER_ABORTED, txn.get()),
         };
         if owner_id == 0 {
             return Err(MvccCodecError::ReservedOwner);
@@ -159,7 +163,7 @@ impl MvccRecord {
                 if identity.txn_id.get() == 0 {
                     return Err(MvccCodecError::ReservedInstallTransaction);
                 }
-                if let RecordOwner::Transaction(owner) = self.owner
+                if let RecordOwner::Transaction(owner) | RecordOwner::Aborted(owner) = self.owner
                     && owner != identity.txn_id
                 {
                     return Err(MvccCodecError::InstallOwnerMismatch {
@@ -209,6 +213,7 @@ impl MvccRecord {
         let owner = match bytes[5] {
             OWNER_TRANSACTION => RecordOwner::Transaction(TxnId::new(owner_raw)),
             OWNER_FROZEN => RecordOwner::Frozen(CommitSeq::new(owner_raw)),
+            OWNER_ABORTED => RecordOwner::Aborted(TxnId::new(owner_raw)),
             _ => return Err(MvccCodecError::UnsupportedFormat),
         };
         let undo_raw = read_u64(bytes, 16).ok_or(MvccCodecError::Malformed)?;
@@ -225,7 +230,10 @@ impl MvccRecord {
                 install_ordinal,
             ))
         };
-        if let (RecordOwner::Transaction(owner_txn), Some(identity)) = (owner, install_identity)
+        if let (
+            RecordOwner::Transaction(owner_txn) | RecordOwner::Aborted(owner_txn),
+            Some(identity),
+        ) = (owner, install_identity)
             && owner_txn != identity.txn_id
         {
             return Err(MvccCodecError::InstallOwnerMismatch {
@@ -369,6 +377,22 @@ impl TransactionStatusTable {
         Ok(entries.get(&txn).copied())
     }
 
+    /// Caller has resolved every reference and excluded outstanding copies.
+    pub(super) fn retire_terminal(&self, txn: TxnId) -> Result<(), StatusTableError> {
+        let shard = self.shard(txn);
+        let mut entries = self.shards[shard]
+            .write()
+            .map_err(|_| StatusTableError::Poisoned(shard))?;
+        match entries.get(&txn) {
+            None => Err(StatusTableError::UnknownTxn(txn)),
+            Some(TransactionStatus::Active) => Err(StatusTableError::StillActive(txn)),
+            Some(_) => {
+                entries.remove(&txn);
+                Ok(())
+            }
+        }
+    }
+
     /// Resolve visibility without consulting physical page versions.
     ///
     /// An active transaction sees its own writes. Other readers see a
@@ -381,6 +405,7 @@ impl TransactionStatusTable {
         snapshot: CommitSeq,
     ) -> Result<RecordVisibility, StatusTableError> {
         match owner {
+            RecordOwner::Aborted(_) => Ok(RecordVisibility::Aborted),
             RecordOwner::Frozen(csn) => Ok(if csn <= snapshot {
                 RecordVisibility::Visible
             } else {
@@ -458,6 +483,8 @@ pub enum StatusTableError {
     DuplicateTxn(TxnId),
     #[error("transaction {0:?} is not present in the status table")]
     UnknownTxn(TxnId),
+    #[error("cannot retire active transaction {0:?}")]
+    StillActive(TxnId),
     #[error("transaction {txn:?} cannot move from {current:?} to {requested:?}")]
     InvalidTransition {
         txn: TxnId,

@@ -24,12 +24,19 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from an empty
-base. The experimental RDB2 format logs installed page images and object
+base. The experimental RDB3 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
 as aborted on reopen, after validating the tree graph and required undo.
-RDB1 stores are rejected, not upgraded. The format bounds the entire
+RDB1 and RDB2 stores are rejected, not upgraded.
+
+Only the latest installation needs a live status. Before the next writer
+can split pages or copy records to undo, it resolves changed heads and
+object creators to a commit sequence or a terminal abort. Retirement waits
+for readers holding raw copies, not for snapshots. Replay resolves each
+installation in turn and starts with no live statuses. It still reads the
+bounded WAL segment into memory. The format bounds the entire
 history to one WAL segment: 128 installations including aborts, one
 writer, 32 objects, up to 32 inline writes per decision and 512 resident
 512-byte pages. Split reservations can refuse writes earlier. There is no

@@ -2,15 +2,72 @@
 
 use super::page_v4::{LeafValueOwned, PageRef, fits_resident_split};
 use super::{BTreeError, BTreeObject};
-use crate::vnext::{BufferPool, CommitSeq, MvccRecord, PageId, PageKey, RecordOwner};
+use crate::vnext::{BufferPool, CommitSeq, MvccRecord, PageId, PageKey, RecordOwner, TxnId};
 use std::collections::HashSet;
 
 impl BTreeObject {
+    /// Live cleanup and replay perform the same fixed-width owner rewrite.
+    /// No earlier pending tag may cross an installation boundary.
+    pub(crate) fn resolve_resident(
+        id: PageId,
+        bytes: &[u8],
+        owner: TxnId,
+        commit: Option<CommitSeq>,
+        prior_cut: CommitSeq,
+    ) -> Result<Option<Vec<u8>>, BTreeError> {
+        let bad = |reason| BTreeError::Corruption { page: id, reason };
+        let page = PageRef::parse(bytes).map_err(|e| bad(e.0))?;
+        page.validate_full().map_err(|e| bad(e.0))?;
+        if !page.is_leaf() {
+            return Ok(None);
+        }
+        let mut entries = page.leaf_entries_owned().map_err(|e| bad(e.0))?;
+        let mut changed = false;
+        for entry in &mut entries {
+            let LeafValueOwned::Inline(value) = &mut entry.value else {
+                return Err(bad("expected inline resident record"));
+            };
+            let record =
+                MvccRecord::from_bytes(value).map_err(|_| bad("invalid resident record"))?;
+            let identity = record
+                .install_identity()
+                .ok_or_else(|| bad("missing install identity"))?;
+            match record.owner() {
+                RecordOwner::Transaction(txn) if txn == owner => {
+                    let terminal = commit.map_or(RecordOwner::Aborted(owner), RecordOwner::Frozen);
+                    *value = MvccRecord::with_install_identity(
+                        terminal,
+                        record.undo_head(),
+                        identity,
+                        record.value().clone(),
+                    )
+                    .to_bytes()
+                    .map_err(|_| bad("invalid terminal record"))?;
+                    changed = true;
+                }
+                RecordOwner::Frozen(csn) if csn <= prior_cut && identity.txn_id() < owner => {}
+                RecordOwner::Aborted(txn) if txn < owner => {}
+                _ => return Err(bad("invalid resident owner transfer")),
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        super::page_v4::build_leaf(
+            bytes.len(),
+            page.high_fence().map_err(|e| bad(e.0))?,
+            page.right_sibling(),
+            &entries,
+        )
+        .map(Some)
+        .map_err(|e| bad(e.0))
+    }
+
     pub(crate) fn validate_resident(
         &self,
         buffer: &BufferPool,
-        outcomes: &[Option<CommitSeq>],
-        creator: crate::vnext::TxnId,
+        created: Option<CommitSeq>,
+        cut: CommitSeq,
         undo: u64,
     ) -> Result<(), BTreeError> {
         let bound = self.metadata().next_page();
@@ -68,13 +125,14 @@ impl BTreeObject {
                         };
                         let record = MvccRecord::from_bytes(&value)
                             .map_err(|_| bad("invalid resident record"))?;
-                        let RecordOwner::Transaction(owner) = record.owner() else {
-                            return Err(bad("expected resident decision owner"));
+                        let valid = match record.owner() {
+                            RecordOwner::Frozen(csn) => {
+                                created.is_some_and(|start| start <= csn && csn <= cut)
+                            }
+                            RecordOwner::Aborted(_) => true,
+                            RecordOwner::Transaction(_) => false,
                         };
-                        if !(1..=outcomes.len() as u64).contains(&owner.get())
-                            || (outcomes[owner.get() as usize - 1].is_some()
-                                && (owner < creator
-                                    || outcomes[creator.get() as usize - 1].is_none()))
+                        if !valid
                             || record.install_identity().is_none()
                             || record.undo_head().is_some_and(|id| id.get() > undo)
                         {

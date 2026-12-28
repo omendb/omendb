@@ -190,6 +190,101 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
 }
 
 #[test]
+fn copied_head_pins_status_but_snapshot_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    let old = db.snapshot();
+    let copies = old.protect().unwrap();
+    let tree = &old.object(ROWS).unwrap().unwrap().tree;
+    let head = || {
+        let BTreeLookup::Found(bytes) = tree.lookup(&db.buffer, b"r").unwrap() else {
+            panic!("missing row")
+        };
+        MvccRecord::from_bytes(&bytes).unwrap()
+    };
+    let copied = head();
+    let owner = TxnId::new(1);
+    assert_eq!(copied.owner(), RecordOwner::Transaction(owner));
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| update(&db));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while head().owner() == copied.owner() {
+            assert!(std::time::Instant::now() < deadline, "head never frozen");
+            std::thread::yield_now();
+        }
+        assert_eq!(head().owner(), RecordOwner::Frozen(old.cut()));
+        assert_eq!(head().install_identity(), copied.install_identity());
+        assert_eq!(
+            db.statuses
+                .visibility(copied.owner(), None, old.cut())
+                .unwrap(),
+            RecordVisibility::Visible
+        );
+        assert!(matches!(
+            db.commit(&[put(ROWS, b"x", b"y")]),
+            Err(ResidentError::Busy)
+        ));
+        drop(copies);
+        writer.join().unwrap();
+    });
+    assert_eq!(db.statuses.status(owner).unwrap(), None);
+    assert_eq!(
+        old.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    assert_eq!(
+        old.range(INDEX, b"", b"z").unwrap(),
+        vec![(b"old".to_vec(), b"r".to_vec())]
+    );
+}
+
+#[test]
+fn one_live_status_covers_the_entire_installation_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    db.commit(&[put(ROWS, b"r", &[1])]).unwrap();
+    let old = db.snapshot();
+    for n in 2..MAX_INSTALLS {
+        db.commit(&[put(ROWS, b"r", &[n as u8])]).unwrap();
+        assert_eq!(db.statuses.status(TxnId::new(n - 1)).unwrap(), None);
+        assert_eq!(
+            db.statuses.status(TxnId::new(n)).unwrap(),
+            Some(TransactionStatus::Committed(CommitSeq::new(n)))
+        );
+    }
+    assert_eq!(old.created_at(ROWS).unwrap(), Some(old.cut()));
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![1]));
+    assert_eq!(
+        old.range(ROWS, b"", b"z").unwrap(),
+        vec![(b"r".to_vec(), vec![1])]
+    );
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    for n in 1..MAX_INSTALLS {
+        assert_eq!(db.statuses.status(TxnId::new(n)).unwrap(), None);
+    }
+    let before = db.snapshot();
+    let last = db.commit(&[put(ROWS, b"r", b"last")]).unwrap();
+    assert_eq!(last.csn.get(), MAX_INSTALLS);
+    assert!(matches!(
+        db.commit(&[put(ROWS, b"r", b"refused")]),
+        Err(ResidentError::Limit)
+    ));
+    assert_eq!(
+        before.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(vec![(MAX_INSTALLS - 1) as u8])
+    );
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"last".to_vec())
+    );
+    assert_eq!(db.statuses.status(TxnId::new(MAX_INSTALLS)).unwrap(), None);
+}
+
+#[test]
 fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
@@ -255,6 +350,12 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
 
     let position = db.commit(&[put(ROWS, &[25], b"winner")]).unwrap();
     assert_eq!(position.csn.get(), 2);
+    assert_eq!(db.statuses.status(TxnId::new(2)).unwrap(), None);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, &[1]).unwrap(),
+        MvccLookup::NotFound
+    );
+    assert_eq!(db.snapshot().created_at(INDEX).unwrap(), None);
     assert_eq!(old.lookup(ROWS, &[25]).unwrap(), MvccLookup::NotFound);
     let final_meta = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
     assert!(final_meta.next_page() >= split.next_page());
@@ -271,14 +372,9 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         view.range(ROWS, &[], &[255]).unwrap(),
         vec![(vec![0], b"seed".to_vec()), (vec![25], b"winner".to_vec())]
     );
-    assert_eq!(
-        db.statuses.status(TxnId::new(2)).unwrap(),
-        Some(TransactionStatus::Aborted)
-    );
-    assert_eq!(
-        db.statuses.status(TxnId::new(3)).unwrap(),
-        Some(TransactionStatus::Committed(position.csn))
-    );
+    for owner in 1..=3 {
+        assert_eq!(db.statuses.status(TxnId::new(owner)).unwrap(), None);
+    }
     db.commit(&[put(INDEX, b"live", b"ok"), put(ROWS, &[0], b"updated")])
         .unwrap();
     assert_eq!(view.created_at(INDEX).unwrap(), None);
@@ -403,10 +499,7 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             let cut = u64::from(seeded) + u64::from(matches!(point, "durable" | "ack"));
             let view = db.snapshot();
             if matches!(point, "installed" | "partial-outcome") {
-                assert_eq!(
-                    db.statuses.status(TxnId::new(cut + 1)).unwrap(),
-                    Some(TransactionStatus::Aborted)
-                );
+                assert_eq!(db.statuses.status(TxnId::new(cut + 1)).unwrap(), None);
             }
             assert_eq!(view.cut().get(), cut);
             for id in [ROWS, INDEX] {
@@ -542,6 +635,49 @@ fn missing_interior_outcome_or_wrong_digest_is_not_a_clean_abort() {
         assert!(matches!(reopen(dir.path()), Err(ResidentError::Invalid(_))));
         assert_eq!(fs::read(path).unwrap(), edited);
     }
+}
+
+#[test]
+fn replay_rejects_a_checksummed_page_that_revives_a_retired_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    for value in [b"a", b"b"] {
+        db.commit(&[put(ROWS, b"r", value)]).unwrap();
+    }
+    drop(db);
+    let path = dir.path().join("wal/wal-00000000.seg");
+    let bytes = fs::read(&path).unwrap();
+    let (header, body) = bytes.split_at(crate::vnext::segment_log::WAL_HEADER_BYTES);
+    let (mut records, status) = parse_log_prefix(body);
+    assert_eq!(status, LogParseStatus::Complete);
+    let [
+        _,
+        LogRecord::ResidentInstall { images: first, .. },
+        _,
+        LogRecord::ResidentInstall { images: second, .. },
+        LogRecord::ResidentOutcome { digest, .. },
+    ] = records.as_mut_slice()
+    else {
+        panic!("expected two installation pairs")
+    };
+    // Preserve the second directory and undo watermark, but copy the first
+    // leaf before its owner was frozen. Both frame checksums remain valid.
+    let start = second.len() - PAGE_BYTES;
+    second[start..].copy_from_slice(&first[first.len() - PAGE_BYTES..]);
+    *digest = crc32c::crc32c(second);
+    let mut edited = header.to_vec();
+    for record in records {
+        edited.extend(record.to_bytes().unwrap());
+    }
+    fs::write(&path, &edited).unwrap();
+    assert!(matches!(
+        reopen(dir.path()),
+        Err(ResidentError::Tree(BTreeError::Corruption {
+            reason: "invalid resident owner transfer",
+            ..
+        }))
+    ));
+    assert_eq!(fs::read(path).unwrap(), edited);
 }
 
 #[test]

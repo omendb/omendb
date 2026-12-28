@@ -10,7 +10,7 @@
 //! and truncates only an incomplete suffix on the final segment; complete
 //! corruption fails closed.
 
-use super::log::MIN_RECORD_BYTES;
+use super::log::{MIN_RECORD_BYTES, next_frame};
 use super::store::ComponentLease;
 use super::{
     LogDevice, LogParseStatus, LogRecord, Lsn, StoreComponent, StoreDirectory, StoreError,
@@ -143,7 +143,16 @@ impl SegmentedFileLogDevice {
             let path = segment_path(&directory, segment);
             let bytes = read_segment(&path, config.segment_bytes)?;
             validate_segment_header(&bytes, incarnation, segment, &path)?;
-            let (frames, status) = parse_log_prefix_frames(&bytes[WAL_HEADER_BYTES..]);
+            let body = &bytes[WAL_HEADER_BYTES..];
+            let mut offset = 0;
+            let status = loop {
+                if offset == body.len() {
+                    break LogParseStatus::Complete;
+                }
+                if let Err(status) = next_frame(body, &mut offset) {
+                    break status;
+                }
+            };
             match status {
                 LogParseStatus::Complete => {
                     if segment == final_segment {
@@ -151,8 +160,7 @@ impl SegmentedFileLogDevice {
                     }
                 }
                 LogParseStatus::Incomplete if segment == final_segment => {
-                    final_valid_len = WAL_HEADER_BYTES as u64
-                        + frames.last().map_or(0, |frame| frame.end_offset());
+                    final_valid_len = WAL_HEADER_BYTES as u64 + offset as u64;
                 }
                 LogParseStatus::Incomplete => {
                     return Err(corrupt(
@@ -226,6 +234,37 @@ impl SegmentedFileLogDevice {
             }
         }
         Ok(output)
+    }
+
+    /// Resident replay retains one bounded byte buffer, not a decoded
+    /// installation and outcome for every transaction in the segment.
+    pub(super) fn resident_records(
+        &self,
+    ) -> io::Result<impl Iterator<Item = io::Result<(Lsn, LogRecord)>>> {
+        let directory = self._lease.wal_directory();
+        if list_segments(&directory)? != [0] {
+            return Err(corrupt("expected only resident segment zero"));
+        }
+        let path = segment_path(&directory, 0);
+        let bytes = read_segment(&path, self.config.segment_bytes)?;
+        validate_segment_header(&bytes, self.store, 0, &path)?;
+        let mut offset = 0;
+        Ok(std::iter::from_fn(move || {
+            let body = &bytes[WAL_HEADER_BYTES..];
+            if offset == body.len() {
+                return None;
+            }
+            let Ok(frame) = next_frame(body, &mut offset) else {
+                offset = body.len();
+                return Some(Err(corrupt("invalid resident WAL frame")));
+            };
+            Some(
+                frame
+                    .end_lsn(0, WAL_HEADER_BYTES as u64)
+                    .map(|lsn| (lsn, frame.into_record()))
+                    .ok_or_else(|| corrupt("resident WAL offset overflow")),
+            )
+        }))
     }
 
     /// Store incarnation bound to this device.

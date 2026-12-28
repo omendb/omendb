@@ -305,43 +305,40 @@ pub fn parse_log_prefix(bytes: &[u8]) -> (Vec<LogRecord>, LogParseStatus) {
 #[must_use]
 pub fn parse_log_prefix_frames(bytes: &[u8]) -> (Vec<ParsedLogRecord>, LogParseStatus) {
     let mut records = Vec::new();
-    let mut offset = 0usize;
-
+    let mut offset = 0;
     while offset < bytes.len() {
-        if bytes.len() - offset < RECORD_HEADER_SIZE {
-            return (records, LogParseStatus::Incomplete);
+        match next_frame(bytes, &mut offset) {
+            Ok(frame) => records.push(frame),
+            Err(status) => return (records, status),
         }
-        let header = &bytes[offset..offset + RECORD_HEADER_SIZE];
-        if !valid_record_header(header) {
-            return (records, LogParseStatus::Corrupt);
-        }
-        let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        if length < MIN_RECORD_LENGTH {
-            return (records, LogParseStatus::Corrupt);
-        }
-        let Some(total) = 4usize.checked_add(length) else {
-            return (records, LogParseStatus::Corrupt);
-        };
-        if bytes.len() - offset < total {
-            return (records, LogParseStatus::Incomplete);
-        }
-        let end = match offset.checked_add(total) {
-            Some(end) => end,
-            None => return (records, LogParseStatus::Corrupt),
-        };
-        let frame = &bytes[offset..end];
-        let Some(record) = decode_complete_record(frame) else {
-            return (records, LogParseStatus::Corrupt);
-        };
-        let end_offset = match u64::try_from(end) {
-            Ok(end) => end,
-            Err(_) => return (records, LogParseStatus::Corrupt),
-        };
-        records.push(ParsedLogRecord { record, end_offset });
-        offset = end;
     }
-
     (records, LogParseStatus::Complete)
+}
+
+/// Advance only over a complete, verified frame. Callers may discard each
+/// decoded record before decoding the next one.
+pub(super) fn next_frame(
+    bytes: &[u8],
+    offset: &mut usize,
+) -> Result<ParsedLogRecord, LogParseStatus> {
+    use LogParseStatus::{Corrupt, Incomplete};
+    let rest = bytes.get(*offset..).ok_or(Corrupt)?;
+    let header = rest.get(..RECORD_HEADER_SIZE).ok_or(Incomplete)?;
+    if !valid_record_header(header) {
+        return Err(Corrupt);
+    }
+    let length = read_u32(header, 0).ok_or(Corrupt)? as usize;
+    if length < MIN_RECORD_LENGTH {
+        return Err(Corrupt);
+    }
+    let total = 4usize.checked_add(length).ok_or(Corrupt)?;
+    let frame = rest.get(..total).ok_or(Incomplete)?;
+    let record = decode_complete_record(frame).ok_or(Corrupt)?;
+    *offset += total;
+    Ok(ParsedLogRecord {
+        record,
+        end_offset: *offset as u64,
+    })
 }
 
 fn valid_record_header(header: &[u8]) -> bool {

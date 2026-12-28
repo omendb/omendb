@@ -387,8 +387,9 @@ impl<'a> OrderedMvccInstaller<'a> {
         let mut history = None;
         loop {
             let record = history.as_ref().map_or(current, |(_, record)| record);
-            let csn = match record.owner() {
-                RecordOwner::Frozen(csn) => csn,
+            let commit = match record.owner() {
+                RecordOwner::Frozen(csn) => Some(csn),
+                RecordOwner::Aborted(_) => None,
                 RecordOwner::Transaction(owner) if owner == writer => {
                     return Err(OrderedMvccInstallError::DifferentEffectBySameTransaction {
                         txn: owner,
@@ -402,16 +403,17 @@ impl<'a> OrderedMvccInstaller<'a> {
                     TransactionStatus::Active => {
                         return Err(OrderedMvccInstallError::ActiveWriterConflict(owner));
                     }
-                    TransactionStatus::Aborted => {
-                        let Some(id) = record.undo_head() else {
-                            return Ok((None, None));
-                        };
-                        // UndoStore validates strictly decreasing predecessor IDs.
-                        history = Some((id, self.undo.get(id)?));
-                        continue;
-                    }
-                    TransactionStatus::Committed(csn) => csn,
+                    TransactionStatus::Aborted => None,
+                    TransactionStatus::Committed(csn) => Some(csn),
                 },
+            };
+            let Some(csn) = commit else {
+                let Some(id) = record.undo_head() else {
+                    return Ok((None, None));
+                };
+                // UndoStore validates strictly decreasing predecessor IDs.
+                history = Some((id, self.undo.get(id)?));
+                continue;
             };
             self.require_predecessor_order(csn, context)?;
             if let Some((id, _)) = history {
