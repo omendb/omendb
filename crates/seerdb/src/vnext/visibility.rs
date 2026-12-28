@@ -16,6 +16,8 @@ pub struct VisibilityFrontier {
     visible: AtomicU64,
     state: Mutex<FrontierState>,
     advanced: Condvar,
+    #[cfg(test)]
+    pub(super) after_publish: Option<fn(CommitSeq, CommitSeq)>,
 }
 
 #[derive(Default)]
@@ -40,6 +42,8 @@ impl VisibilityFrontier {
                 recovery_required: false,
             }),
             advanced: Condvar::new(),
+            #[cfg(test)]
+            after_publish: None,
         }
     }
 
@@ -63,7 +67,12 @@ impl VisibilityFrontier {
         csn: CommitSeq,
     ) -> Result<CommitSeq, VisibilityError> {
         statuses.commit(txn, csn)?;
-        self.mark_ready(csn)
+        let visible = self.mark_ready(csn)?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_publish {
+            hook(csn, visible);
+        }
+        Ok(visible)
     }
 
     /// Complete one synchronous commit: publish its status and CSN as ready, then

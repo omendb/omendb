@@ -552,6 +552,11 @@ impl LogDevice for CrashWal {
     }
 
     fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
+        if self.point == "appended" {
+            // Process loss preserves the kernel's complete unsynced write.
+            // This expectation does not extend to device or host failure.
+            exit(42);
+        }
         self.inner.sync_through(lsn)?;
         if self.point == "durable" {
             exit(42);
@@ -566,19 +571,42 @@ fn crash_child() {
         return;
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
-    let store = reacquire(Path::new(&path));
-    let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
-    let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
-    let replay = redo::Replay::read(&wal, &undo).unwrap();
-    if point == "replay" {
+    let path = Path::new(&path);
+    if point == "follow-up" {
+        let db = reopen(path).unwrap();
+        db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
+            .unwrap();
         exit(42);
     }
-    let device = CrashWal {
-        inner: wal,
-        point: point.clone(),
+    let db = if matches!(point.as_str(), "opened" | "published" | "ack") {
+        let mut db = reopen(path).unwrap();
+        if point == "opened" {
+            exit(42);
+        }
+        if point == "published" {
+            // Inside publish_commit, before the coordinator can complete or ACK.
+            db.frontier.after_publish = Some(|csn, visible| {
+                assert_eq!(visible, csn);
+                exit(42);
+            });
+        }
+        db
+    } else {
+        let store = reacquire(path);
+        let wal = Arc::new(SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap());
+        let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
+        let replay = redo::Replay::read(&wal, &undo).unwrap();
+        if point == "replay" {
+            exit(42);
+        }
+        let device = CrashWal {
+            inner: wal,
+            point: point.clone(),
+        };
+        let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+        assert_ne!(point, "seal", "expected an abort seal during recovery");
+        db
     };
-    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
-    assert_ne!(point, "seal", "expected an abort seal during recovery");
     if db.snapshot().cut().get() == 0 {
         seed(&db);
     } else {
@@ -598,15 +626,109 @@ fn crash(path: &Path, point: &str) {
     assert_eq!(status.code(), Some(42), "child failed at {point}");
 }
 
+fn recovered_head(
+    db: &ResidentDatabase,
+    object: StorageObjectId,
+    key: &[u8],
+    owner: RecordOwner,
+    identity: InstallIdentity,
+) {
+    let tree = &db.objects[slot(object).unwrap()].get().unwrap().tree;
+    let BTreeLookup::Found(bytes) = tree.lookup(&db.buffer, key).unwrap() else {
+        panic!("missing physical record {object:?} {key:?}");
+    };
+    let record = MvccRecord::from_bytes(&bytes).unwrap();
+    assert_eq!(record.owner(), owner);
+    assert_eq!(record.install_identity(), Some(identity));
+}
+
+fn check_recovered_pair(db: &ResidentDatabase, cut: u64, sealed: bool, follow_up: bool) {
+    let view = db.snapshot();
+    let visible = cut + u64::from(follow_up);
+    let last_owner = visible + u64::from(sealed);
+    assert_eq!(view.cut().get(), visible);
+    assert_eq!(db.writer.lock().unwrap().last_owner, last_owner);
+    for id in 1..=OBJECTS as u64 {
+        let object = StorageObjectId::new(id);
+        let known = matches!(object, ROWS | INDEX);
+        assert_eq!(
+            db.objects[slot(object).unwrap()].get().is_some(),
+            known && last_owner != 0
+        );
+        let expected = (known && visible != 0).then_some(CommitSeq::new(1));
+        assert_eq!(view.created_at(object).unwrap(), expected);
+    }
+    let mut rows = Vec::new();
+    let mut index = Vec::new();
+    if follow_up {
+        rows.push((b"after".to_vec(), b"ok".to_vec()));
+        index.push((b"ok".to_vec(), b"after".to_vec()));
+        for (object, key, ordinal) in [(ROWS, b"after".as_slice(), 0), (INDEX, b"ok", 1)] {
+            recovered_head(
+                db,
+                object,
+                key,
+                RecordOwner::Frozen(view.cut()),
+                InstallIdentity::new(TxnId::new(last_owner), ordinal),
+            );
+        }
+    }
+    if cut != 0 {
+        let value = if cut == 1 { b"old" } else { b"new" };
+        rows.push((b"r".to_vec(), value.to_vec()));
+        index.push((value.to_vec(), b"r".to_vec()));
+        index.sort();
+    }
+    assert_eq!(view.range(ROWS, &[], &[255]).unwrap(), rows);
+    assert_eq!(view.range(INDEX, &[], &[255]).unwrap(), index);
+    for (object, records) in [(ROWS, rows), (INDEX, index)] {
+        for (key, value) in records {
+            assert_eq!(view.lookup(object, &key).unwrap(), MvccLookup::Found(value));
+        }
+    }
+    if cut == 0 {
+        assert_eq!(view.lookup(ROWS, b"r").unwrap(), MvccLookup::NotFound);
+    }
+    if cut != 1 {
+        let old = if cut == 2 {
+            MvccLookup::Deleted
+        } else {
+            MvccLookup::NotFound
+        };
+        assert_eq!(view.lookup(INDEX, b"old").unwrap(), old);
+    }
+    if cut != 2 {
+        assert_eq!(view.lookup(INDEX, b"new").unwrap(), MvccLookup::NotFound);
+    }
+    if sealed {
+        // The physical loser survives even when neither object is visible.
+        // A later commit must not reuse its identity or make it visible.
+        let loser = TxnId::new(cut + 1);
+        assert_eq!(db.statuses.status(loser).unwrap(), None);
+        for (object, key, ordinal) in [(ROWS, b"r".as_slice(), 0), (INDEX, b"old", 1)] {
+            recovered_head(
+                db,
+                object,
+                key,
+                RecordOwner::Aborted(loser),
+                InstallIdentity::new(loser, ordinal),
+            );
+        }
+    }
+}
+
 #[test]
 fn process_loss_resolves_creation_and_updates_as_one_decision() {
     for seeded in [false, true] {
         for point in [
+            "opened",
             "before",
             "partial",
             "installed",
             "partial-outcome",
+            "appended",
             "durable",
+            "published",
             "ack",
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -617,41 +739,15 @@ fn process_loss_resolves_creation_and_updates_as_one_decision() {
             drop(db);
             crash(dir.path(), point);
             crash(dir.path(), "replay");
-            let db = reopen(dir.path()).unwrap();
-            let cut = u64::from(seeded) + u64::from(matches!(point, "durable" | "ack"));
-            let view = db.snapshot();
-            if matches!(point, "installed" | "partial-outcome") {
-                assert_eq!(db.statuses.status(TxnId::new(cut + 1)).unwrap(), None);
-            }
-            assert_eq!(view.cut().get(), cut);
-            for id in [ROWS, INDEX] {
-                assert_eq!(
-                    view.created_at(id).unwrap(),
-                    (cut != 0).then_some(CommitSeq::new(1))
-                );
-            }
-            if cut == 0 {
-                assert_eq!(view.lookup(ROWS, b"r").unwrap(), MvccLookup::NotFound);
-                assert!(view.range(INDEX, b"", b"z").unwrap().is_empty());
-            } else {
-                let value = if cut == 1 { b"old" } else { b"new" };
-                assert_eq!(
-                    view.lookup(ROWS, b"r").unwrap(),
-                    MvccLookup::Found(value.to_vec())
-                );
-                assert_eq!(
-                    view.range(INDEX, b"", b"z").unwrap(),
-                    vec![(value.to_vec(), b"r".to_vec())]
-                );
-            }
-            db.commit(&[put(ROWS, b"after", b"ok")]).unwrap();
-            drop(db);
-            let db = reopen(dir.path()).unwrap();
-            assert_eq!(db.snapshot().cut().get(), cut + 1);
-            assert_eq!(
-                db.snapshot().lookup(ROWS, b"after").unwrap(),
-                MvccLookup::Found(b"ok".to_vec())
-            );
+            let cut = u64::from(seeded)
+                + u64::from(matches!(
+                    point,
+                    "appended" | "durable" | "published" | "ack"
+                ));
+            let sealed = matches!(point, "installed" | "partial-outcome");
+            check_recovered_pair(&reopen(dir.path()).unwrap(), cut, sealed, false);
+            crash(dir.path(), "follow-up");
+            check_recovered_pair(&reopen(dir.path()).unwrap(), cut, sealed, true);
         }
     }
 }
