@@ -47,12 +47,18 @@ impl LogDevice for PausedWal {
         if frame == 2 && self.point == "success" {
             self.pause(frame);
         }
-        if frame == 4 && self.point == "group-torn" {
+        if frame == 4 && self.point.starts_with("group-abort-") {
+            assert!(matches!(
+                parse_log_prefix(bytes).0.as_slice(),
+                [LogRecord::ResidentOutcome { commit: None, .. }]
+            ));
+        }
+        if frame == 4 && matches!(self.point.as_str(), "group-torn" | "group-abort-torn") {
             self.wal.append(&bytes[..bytes.len() / 2])?;
             exit(42);
         }
         let end = self.wal.append(bytes)?;
-        if frame == 1 {
+        if frame == 1 || (self.point == "certify" && frame % 4 == 1) {
             self.pause(frame);
         }
         Ok(end)
@@ -61,9 +67,9 @@ impl LogDevice for PausedWal {
     fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
         let first = self.syncs.fetch_add(1, Ordering::Relaxed) == 0;
         self.wal.sync_through(lsn)?;
-        if first {
+        if first || self.point == "certify" {
             let count = self.frames.load(Ordering::Relaxed);
-            if self.point == "group-durable" {
+            if matches!(self.point.as_str(), "group-durable" | "group-abort-durable") {
                 assert_eq!(count, 4);
                 exit(42);
             }
@@ -194,6 +200,16 @@ pub(super) fn run(path: &Path, point: &str) {
                 let prepared = db.prepare(&batch, &cancel).unwrap();
                 drop(db.dispatch(prepared, None).unwrap());
                 return None;
+            }
+            if point == "cancel" || point.starts_with("group-abort-") {
+                // A cancelled leader has no write evidence. A winning
+                // leader must invalidate this read before the shared sync.
+                let view = db.snapshot();
+                assert_eq!(
+                    view.lookup(ROWS, b"r").unwrap(),
+                    MvccLookup::Found(b"old".to_vec())
+                );
+                return Some(view.commit(&batch));
             }
             Some(db.commit(&batch))
         });
@@ -344,6 +360,8 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
     drop(db);
     assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 0);
 }
+
+mod certification;
 
 #[test]
 fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
@@ -523,7 +541,12 @@ fn staged_history_survives_interrupted_leader_seal_and_is_trimmed() {
 
 #[test]
 fn grouped_restart_preserves_only_the_complete_decision_prefix() {
-    for point in ["group-torn", "group-durable"] {
+    for point in [
+        "group-torn",
+        "group-durable",
+        "group-abort-torn",
+        "group-abort-durable",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let db = ResidentDatabase::create(dir.path()).unwrap();
         seed(&db);

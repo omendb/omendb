@@ -66,6 +66,18 @@ after appending the first installation. It finishes both batches' tree work,
 undo sync and image encoding before appending the first decision. One WAL
 sync covers both, followed by one visible-prefix advance.
 
+`ResidentSnapshot::commit` consumes a snapshot and checks the objects it
+read. Each point, gap, range or creation check observes the entire object,
+even if it was absent. A later write anywhere in that object can cause
+`SerializationFailure`; retry from fresh reads. Blind writes alone do not
+register reads. This is a kernel contract, not SQL isolation.
+
+The installer screens stale reads before installation and certifies again
+before each decision. The second member must account for the first commit
+even before publication. A late conflict logs an abort, retains physical
+splits and consumes an installation ID but no commit sequence. The next
+writer drains terminal owners even if no new installation fits.
+
 The group is not an atomic transaction: process loss can leave only the
 first decision complete. Even when the first outcome is missing, the undo
 file can contain one unreferenced batch from the second installation.

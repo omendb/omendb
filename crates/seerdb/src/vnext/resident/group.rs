@@ -17,13 +17,40 @@ pub(super) enum Window {
 struct Installation {
     frame: Vec<u8>,
     digest: u32,
+    reads: Option<ReadSet>,
+    writes: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Rejection {
+    Cancelled,
+    Stale,
+}
+
+enum Outcome {
+    Pending,
+    Commit(AppendTicket),
+    Abort(Rejection),
+}
+
+impl Writer {
+    fn certify(&self, reads: Option<ReadSet>) -> Result<(), Rejection> {
+        if let Some(reads) = reads {
+            for (index, &last) in self.last_write.iter().enumerate() {
+                if reads.objects & (1 << index) != 0 && last > reads.cut {
+                    return Err(Rejection::Stale);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Member<'a> {
     tx: Transaction,
     intents: WriteIntentGuard<'a>,
     _credit: PreparationSlot,
-    ticket: Option<AppendTicket>,
+    outcome: Outcome,
 }
 
 struct Group<'a> {
@@ -142,6 +169,11 @@ impl Core {
         if cancelled() {
             return Err(ResidentError::Cancelled);
         }
+        // Retiring the previous group consumes no new installation, WAL
+        // or split grant. Even a full store must make cleanup progress.
+        group.resolved = false;
+        self.drain(&mut writer)?;
+        group.resolved = true;
         self.check_capacity(&writer, &prepared)?;
         writer.reservation.ensure(&self.undo)?;
         if cancelled() {
@@ -149,7 +181,6 @@ impl Core {
         }
 
         group.resolved = false;
-        self.drain(&mut writer)?;
         let prior = self.frontier.snapshot();
         *self.window.lock().map_err(|_| ResidentError::Fenced)? = Window::Open;
         let leader = group.install(&mut writer, prepared)?;
@@ -159,14 +190,11 @@ impl Core {
         // Freeze the choice before any split can inherit it. The exclusive
         // grant makes the projected CSN stable, but nothing is accepted yet.
         let projected = if cancelled() {
-            None
+            Err(Rejection::Cancelled)
         } else {
-            Some(
-                self.appender
-                    .next_csn()
-                    .map_err(OrderedCommitError::from)?
-                    .ok_or(ResidentError::Limit)?,
-            )
+            writer
+                .certify(leader.reads)
+                .map(|()| CommitSeq::new(prior.get() + 1))
         };
         let mut follower = None;
         // Never wait to fill a group, and never accept a join during sync.
@@ -189,7 +217,7 @@ impl Core {
                 let _ = reply.send(Err(error));
             } else {
                 group.reply = Some(reply);
-                self.resolve_pages(&mut writer, projected, prior)?;
+                self.resolve_pages(&mut writer, projected.ok(), prior)?;
                 writer.folded = Some(first.tx.id());
                 follower = Some(group.install(&mut writer, batch)?);
             }
@@ -197,18 +225,24 @@ impl Core {
 
         // RDB5 keeps each installation adjacent to its outcome. All page
         // access, undo I/O and image encoding precede the first decision.
-        let mut end = group.decide(0, leader.digest, projected)?;
+        let mut end = group.decide(&mut writer, 0, &leader, projected)?;
         if let Some(installation) = follower {
             self.appender
                 .append_resident_frame(&installation.frame)
                 .map_err(OrderedCommitError::from)?;
             let csn = CommitSeq::new(projected.unwrap_or(prior).get() + 1);
-            end = group.decide(1, installation.digest, Some(csn))?;
+            // The first outcome is accepted but not yet visible. An early
+            // screen against the prior cut alone would miss its writes.
+            let decision = writer.certify(installation.reads).map(|()| csn);
+            end = group.decide(&mut writer, 1, &installation, decision)?;
         }
         group.finish(prior, end)
     }
 
     fn check_capacity(&self, writer: &Writer, prepared: &Preparation) -> Result<(), ResidentError> {
+        writer
+            .certify(prepared.reads)
+            .map_err(|_| ResidentError::SerializationFailure)?;
         if writer.last_owner >= MAX_INSTALLS {
             return Err(ResidentError::Limit);
         }
@@ -280,7 +314,7 @@ impl<'a> Group<'a> {
             tx,
             intents,
             _credit: prepared._slot,
-            ticket: None,
+            outcome: Outcome::Pending,
         });
         #[cfg(test)]
         if let Some(hook) = db.before_capture.get() {
@@ -289,36 +323,53 @@ impl<'a> Group<'a> {
         let images = redo::capture(db, writer)?;
         let digest = crc32c::crc32c(&images);
         let frame = LogRecord::ResidentInstall { owner, images }.to_bytes()?;
-        Ok(Installation { frame, digest })
+        Ok(Installation {
+            frame,
+            digest,
+            reads: prepared.reads,
+            writes: prepared.writes,
+        })
     }
 
     fn decide(
         &mut self,
+        writer: &mut Writer,
         index: usize,
-        digest: u32,
-        projected: Option<CommitSeq>,
+        installation: &Installation,
+        decision: Result<CommitSeq, Rejection>,
     ) -> Result<Lsn, ResidentError> {
         let member = &mut self.members[index];
         let appender = &self.db.appender;
-        if let Some(csn) = projected {
-            let ticket = appender
-                .append_decision(&mut member.tx, Some(digest))
-                .map_err(OrderedCommitError::from)?;
-            if ticket.csn() != csn {
-                return Err(ResidentError::Invalid("unexpected resident sequence"));
+        let digest = installation.digest;
+        match decision {
+            Ok(csn) => {
+                let ticket = appender
+                    .append_decision(&mut member.tx, Some(digest))
+                    .map_err(OrderedCommitError::from)?;
+                if ticket.csn() != csn {
+                    return Err(ResidentError::Invalid("unexpected resident sequence"));
+                }
+                for (index, last) in writer.last_write.iter_mut().enumerate() {
+                    if installation.writes & (1 << index) != 0 {
+                        *last = csn;
+                    }
+                }
+                member.outcome = Outcome::Commit(ticket);
+                Ok(ticket.decision_lsn())
             }
-            member.ticket = Some(ticket);
-            Ok(ticket.decision_lsn())
-        } else {
-            let frame = LogRecord::ResidentOutcome {
-                owner: member.tx.id(),
-                commit: None,
-                digest,
+            Err(reason) => {
+                let frame = LogRecord::ResidentOutcome {
+                    owner: member.tx.id(),
+                    commit: None,
+                    digest,
+                }
+                .to_bytes()?;
+                let end = appender
+                    .append_resident_frame(&frame)
+                    .map_err(OrderedCommitError::from)?;
+                member.outcome = Outcome::Abort(reason);
+                Ok(end)
             }
-            .to_bytes()?;
-            Ok(appender
-                .append_resident_frame(&frame)
-                .map_err(OrderedCommitError::from)?)
         }
     }
 
@@ -336,18 +387,24 @@ impl<'a> Group<'a> {
                 .map_err(OrderedCommitError::from)?;
             for member in &mut self.members {
                 let tx = &mut member.tx;
-                if let Some(ticket) = member.ticket {
-                    let csn = ticket.csn();
-                    if csn.get() != visible.get() + 1 {
-                        return Err(ResidentError::Invalid("noncontiguous group"));
+                match member.outcome {
+                    Outcome::Pending => {
+                        return Err(ResidentError::Invalid("undecided group member"));
                     }
-                    tx.mark_durable(ticket.decision_lsn())
-                        .map_err(OrderedCommitError::from)?;
-                    self.db.statuses.commit(tx.id(), csn)?;
-                    visible = csn;
-                } else {
-                    tx.abort().map_err(OrderedCommitError::from)?;
-                    self.db.statuses.abort(tx.id())?;
+                    Outcome::Commit(ticket) => {
+                        let csn = ticket.csn();
+                        if csn.get() != visible.get() + 1 {
+                            return Err(ResidentError::Invalid("noncontiguous group"));
+                        }
+                        tx.mark_durable(ticket.decision_lsn())
+                            .map_err(OrderedCommitError::from)?;
+                        self.db.statuses.commit(tx.id(), csn)?;
+                        visible = csn;
+                    }
+                    Outcome::Abort(_) => {
+                        tx.abort().map_err(OrderedCommitError::from)?;
+                        self.db.statuses.abort(tx.id())?;
+                    }
                 }
             }
             if visible != prior {
@@ -357,14 +414,19 @@ impl<'a> Group<'a> {
                     .map_err(OrderedCommitError::from)?;
             }
             for member in &mut self.members {
-                if member.ticket.is_some() {
+                if matches!(member.outcome, Outcome::Commit(_)) {
                     member.tx.mark_visible().map_err(OrderedCommitError::from)?;
                 }
                 member.tx.release().map_err(OrderedCommitError::from)?;
             }
         }
         self.resolved = true;
-        let result = |m: &Member<'_>| m.tx.commit_position().ok_or(ResidentError::Cancelled);
+        let result = |m: &Member<'_>| match m.outcome {
+            Outcome::Commit(_) => m.tx.commit_position().ok_or(ResidentError::Fenced),
+            Outcome::Abort(Rejection::Cancelled) => Err(ResidentError::Cancelled),
+            Outcome::Abort(Rejection::Stale) => Err(ResidentError::SerializationFailure),
+            Outcome::Pending => unreachable!("publication requires decisions"),
+        };
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(result(&self.members[1]));
         }

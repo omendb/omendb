@@ -14,7 +14,7 @@ use super::*;
 use durable_fs::SyncClass;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const FRAMES: usize = 512;
@@ -38,6 +38,8 @@ const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
 pub enum ResidentError {
     #[error("resident transaction cancelled before commit")]
     Cancelled,
+    #[error("a resident object read by this snapshot has changed")]
+    SerializationFailure,
     #[error("resident transaction exceeds object, record or installation limits")]
     Limit,
     #[error("resident preparation or installation is busy")]
@@ -126,6 +128,8 @@ impl Reservation {
 // Each slot covers a full private batch through submission. Dropping a
 // preparer cannot abandon an owner, snapshot, intent or frame reservation.
 struct Preparation {
+    reads: Option<ReadSet>,
+    writes: u32,
     effects: Vec<write_set::PrivateEffect>,
     _slot: PreparationSlot,
 }
@@ -138,7 +142,18 @@ impl Drop for PreparationSlot {
     }
 }
 
+const _: () = assert!(OBJECTS <= u32::BITS as usize);
+
+#[derive(Clone, Copy)]
+struct ReadSet {
+    cut: CommitSeq,
+    objects: u32,
+}
+
 struct Writer {
+    // No snapshot predates this open. The single decision lane updates
+    // these marks before certifying the next member, not at publication.
+    last_write: [CommitSeq; OBJECTS],
     reservation: Reservation,
     last_owner: u64,
     // A group's first member is already folded into the pages, but an
@@ -256,6 +271,7 @@ impl ResidentDatabase {
             preparing: Arc::new(AtomicUsize::new(0)),
             window: Mutex::new(group::Window::Idle),
             writer: Mutex::new(Writer {
+                last_write: [cut; OBJECTS],
                 reservation: Reservation::Wal(wal.clone()),
                 last_owner,
                 folded: None,
@@ -379,8 +395,9 @@ impl ResidentDatabase {
         // The envelope is fixed-width for every owner, ordinal and undo ID.
         // Validate even superseded inputs without inventing a provisional ID.
         let scratch = [0u8; PAGE_BYTES];
+        let mut objects = 0;
         for write in writes {
-            slot(write.object)?;
+            objects |= 1 << slot(write.object)?;
             let len = write.value.map_or(0, <[u8]>::len);
             if write.key.len() > PAGE_BYTES || len > PAGE_BYTES {
                 return Err(ResidentError::Limit);
@@ -402,6 +419,8 @@ impl ResidentDatabase {
             })
             .collect();
         Ok(Preparation {
+            reads: None,
+            writes: objects,
             effects,
             _slot: credit,
         })
@@ -409,7 +428,8 @@ impl ResidentDatabase {
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
         ResidentSnapshot {
-            db: &self.core,
+            db: self,
+            observed: AtomicU32::new(0),
             cut: self.core.frontier.snapshot(),
         }
     }
@@ -417,7 +437,8 @@ impl ResidentDatabase {
 
 /// Retains the originating store and one contiguous visibility cut.
 pub struct ResidentSnapshot<'a> {
-    db: &'a Core,
+    db: &'a ResidentDatabase,
+    observed: AtomicU32,
     cut: CommitSeq,
 }
 
@@ -426,12 +447,29 @@ impl ResidentSnapshot<'_> {
         self.cut
     }
 
+    /// Commit blind writes conditional on this view's reads. Every point,
+    /// absence, range and creation check observes the whole object, so a
+    /// disjoint key in that object can also cause SerializationFailure.
+    /// Retry with a fresh snapshot and new reads, not just the writes.
+    pub fn commit(self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
+        let mut prepared = self.db.prepare(writes, &AtomicBool::new(false))?;
+        prepared.reads = Some(ReadSet {
+            cut: self.cut,
+            objects: self.observed.into_inner(),
+        });
+        self.db.submit(prepared, None)
+    }
+
     fn object(&self, id: StorageObjectId) -> Result<Option<&Object>, ResidentError> {
         self.db
+            .core
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        let Some(obj) = self.db.objects[slot(id)?].get() else {
+        let index = slot(id)?;
+        // Register before directory lookup, including an absent object.
+        self.observed.fetch_or(1 << index, Ordering::Relaxed);
+        let Some(obj) = self.db.core.objects[index].get() else {
             return Ok(None);
         };
         Ok(self.creation(obj)?.map(|_| obj))
@@ -443,7 +481,7 @@ impl ResidentSnapshot<'_> {
             return Ok((word != 0 && word <= self.cut.get()).then_some(CommitSeq::new(word)));
         }
         let owner = TxnId::new(word & !PENDING);
-        match self.db.statuses.status(owner)? {
+        match self.db.core.statuses.status(owner)? {
             Some(TransactionStatus::Committed(csn)) if csn <= self.cut => Ok(Some(csn)),
             Some(_) => Ok(None),
             None => Err(ResidentError::Invalid("missing object owner")),
@@ -451,11 +489,16 @@ impl ResidentSnapshot<'_> {
     }
 
     fn protect(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ResidentError> {
-        self.db.copies.read().map_err(|_| ResidentError::Fenced)
+        self.db
+            .core
+            .copies
+            .read()
+            .map_err(|_| ResidentError::Fenced)
     }
 
     fn reader(&self) -> OrderedMvccReader<'_> {
-        OrderedMvccReader::new(&self.db.admission, &self.db.statuses, &self.db.undo)
+        let core = &self.db.core;
+        OrderedMvccReader::new(&core.admission, &core.statuses, &core.undo)
     }
 
     pub fn created_at(&self, id: StorageObjectId) -> Result<Option<CommitSeq>, ResidentError> {
@@ -470,7 +513,7 @@ impl ResidentSnapshot<'_> {
         };
         Ok(self
             .reader()
-            .lookup(tree, &self.db.buffer, key, None, self.cut)?)
+            .lookup(tree, &self.db.core.buffer, key, None, self.cut)?)
     }
 
     pub fn range(
@@ -490,7 +533,7 @@ impl ResidentSnapshot<'_> {
         let mut rows = Vec::new();
         while !cursor.is_done() {
             let _copies = self.protect()?;
-            rows.extend(cursor.next_batch(&reader, tree, &self.db.buffer, 64)?);
+            rows.extend(cursor.next_batch(&reader, tree, &self.db.core.buffer, 64)?);
         }
         Ok(rows)
     }
