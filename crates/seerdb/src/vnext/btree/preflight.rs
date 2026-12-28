@@ -11,7 +11,7 @@ use super::tree_v4::{BTreeError, BTreeObject};
 impl BTreeObject {
     /// Validate that one inline key/value can fit by itself in a leaf for this
     /// buffer pool's configured page size. No page, allocation ID, or tree state
-    /// is mutated.
+    /// is mutated. Resident-only trees also require split and fence headroom.
     pub fn preflight_inline_upsert(
         &self,
         buffer: &BufferPool,
@@ -25,6 +25,9 @@ impl BTreeObject {
             key: key.to_vec(),
             value: LeafValueOwned::Inline(value.to_vec()),
         };
+        if buffer.is_resident_only() && !page_v4::fits_resident_split(buffer.page_size(), &entry) {
+            return Err(BTreeError::EntryTooLarge);
+        }
         page_v4::build_leaf(buffer.page_size(), None, None, &[entry])
             .map(|_| ())
             .map_err(|_| BTreeError::EntryTooLarge)

@@ -42,6 +42,12 @@ pub enum PageIoOperation {
 /// Error from the vNext buffer baseline.
 #[derive(Debug, thiserror::Error)]
 pub enum BufferError {
+    #[error("resident-only pool has no backing device")]
+    NoBackingDevice,
+    #[error("resident installation is already in progress")]
+    ResidentWriterBusy,
+    #[error("resident installation was interrupted")]
+    ResidentWriterPoisoned,
     #[error("buffer pool must contain at least one frame")]
     EmptyPool,
     #[error("buffer page size must be nonzero")]
@@ -171,10 +177,15 @@ enum WritebackTarget {
 pub struct BufferPool {
     frames: Box<[FrameSlot]>,
     translation: TranslationTable,
-    io: Arc<dyn PageIo>,
+    backing: Backing,
     clock: AtomicUsize,
     page_size: usize,
     metrics: BufferMetrics,
+}
+
+enum Backing {
+    Device(Arc<dyn PageIo>),
+    Resident(Mutex<()>),
 }
 
 impl BufferPool {
@@ -184,6 +195,17 @@ impl BufferPool {
         page_size: usize,
         io: Arc<dyn PageIo>,
     ) -> Result<Self, BufferError> {
+        Self::build(frame_count, page_size, Backing::Device(io))
+    }
+
+    /// Fixed-capacity pool without a page device. Dirty images cannot escape
+    /// by eviction or explicit flush. Create empty trees before use, then
+    /// mutate them exclusively through the ordered commit coordinator.
+    pub fn resident(frame_count: usize, page_size: usize) -> Result<Self, BufferError> {
+        Self::build(frame_count, page_size, Backing::Resident(Mutex::new(())))
+    }
+
+    fn build(frame_count: usize, page_size: usize, backing: Backing) -> Result<Self, BufferError> {
         if frame_count == 0 {
             return Err(BufferError::EmptyPool);
         }
@@ -197,11 +219,42 @@ impl BufferPool {
         Ok(Self {
             frames,
             translation: TranslationTable::new(),
-            io,
+            backing,
             clock: AtomicUsize::new(0),
             page_size,
             metrics: BufferMetrics::default(),
         })
+    }
+
+    pub(super) fn is_resident_only(&self) -> bool {
+        matches!(self.backing, Backing::Resident(_))
+    }
+
+    /// Exclude other installers while checking and consuming the frame grant.
+    /// Readers need no grant: they cannot load or evict resident pages.
+    pub(super) fn admit_resident_install(
+        &self,
+        effects: usize,
+    ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, BufferError> {
+        let Backing::Resident(writer) = &self.backing else {
+            return Ok(None);
+        };
+        let guard = writer.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => BufferError::ResidentWriterBusy,
+            std::sync::TryLockError::Poisoned(_) => BufferError::ResidentWriterPoisoned,
+        })?;
+        // With minimum fanout two there are at most log2(capacity) + 1
+        // levels. Allow one sibling per level and one new root per effect.
+        let per_effect = self.frames.len().ilog2() as usize + 2;
+        let free = self
+            .frames
+            .iter()
+            .filter(|slot| slot.meta.state() == FrameState::Free)
+            .count();
+        if effects > free / per_effect {
+            return Err(BufferError::NoVictim);
+        }
+        Ok(Some(guard))
     }
 
     /// Return the configured logical page size.
@@ -365,6 +418,9 @@ impl BufferPool {
     }
 
     fn load_miss(&self, key: PageKey) -> Result<Option<PageGuard<'_>>, BufferError> {
+        let Backing::Device(io) = &self.backing else {
+            return Err(BufferError::NoBackingDevice);
+        };
         let Some(loading) = self.reserve_page(key)? else {
             return Ok(None);
         };
@@ -374,7 +430,7 @@ impl BufferPool {
                 frame: slot.id,
                 component: "bytes",
             })?;
-            self.io.read_page(key, &mut bytes)
+            io.read_page(key, &mut bytes)
         };
         if let Err(source) = read_result {
             self.metrics.load_failures.fetch_add(1, Ordering::Relaxed);
@@ -518,6 +574,7 @@ impl BufferPool {
                     Ok(incarnation) => return Ok((slot, incarnation)),
                     Err(_) => continue,
                 },
+                FrameState::Resident if self.is_resident_only() => continue,
                 FrameState::Resident => {
                     self.metrics
                         .eviction_attempts
@@ -609,6 +666,9 @@ impl BufferPool {
     }
 
     fn writeback(&self, slot: &FrameSlot, target: WritebackTarget) -> Result<(), BufferError> {
+        let Backing::Device(io) = &self.backing else {
+            return Err(BufferError::NoBackingDevice);
+        };
         self.metrics
             .writeback_attempts
             .fetch_add(1, Ordering::Relaxed);
@@ -624,7 +684,7 @@ impl BufferPool {
             }
         };
         let result = match slot.bytes.read() {
-            Ok(bytes) => self.io.write_page(key, &bytes),
+            Ok(bytes) => io.write_page(key, &bytes),
             Err(_) => {
                 let _ = slot.meta.abort_writeback();
                 return Err(BufferError::Poisoned {

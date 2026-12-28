@@ -1,13 +1,9 @@
-//! Durable-WAL-first commit orchestration for ordered MVCC objects.
+//! Ordered MVCC commit orchestration.
 //!
-//! The coordinator uses durable-decision-first ordering. Write intents are
-//! acquired before predecessor validation, so write conflicts and current-record
-//! corruption are discovered before commit authority enters the WAL. Required
-//! before-images may be appended during this pre-WAL validation phase but remain
-//! unreachable garbage on a clean abort. Shared page mutation begins only after
-//! the decision WAL and all referenced undo are durable. Page persistence still
-//! does not become recovery authority until structurally complete checkpoint
-//! publication lands.
+//! Resident trees install tentative heads before entering the WAL. Their pool
+//! has no writeback path. Device-backed trees still require decision and undo
+//! durability first: logical WAL cannot reconstruct a tentative physical split.
+//! Both paths share intents, owner status, decision order and publication.
 
 use super::{
     BTreeError, BTreeObject, BufferError, BufferPool, CommitAppendError, CommitAppender,
@@ -117,13 +113,10 @@ impl<'a> OrderedCommitCoordinator<'a> {
 
     /// Commit one transaction across one or more authoritative ordered objects.
     ///
-    /// Intents, deterministic representability checks and predecessor conflict
-    /// validation all happen before `begin_validation`/WAL append. Preparing a
-    /// predecessor may append an unreachable undo before-image, but no page can
-    /// reference it and no commit decision exists yet. Once WAL append may have
-    /// happened, every uncertain or post-decision failure fences this
-    /// coordinator. After decision durability, one grouped undo barrier covers
-    /// all prepared effects before the first shared page mutation.
+    /// Resident-only pools admit one installer at a time. A clean append
+    /// refusal aborts its owner, not the structural edits. Interrupted shared
+    /// edits and uncertain decisions fence the runtime. Neither a tentative
+    /// head nor a durable decision advances the reader frontier on its own.
     pub fn commit(
         &self,
         transaction: &mut Transaction,
@@ -137,6 +130,11 @@ impl<'a> OrderedCommitCoordinator<'a> {
         }
 
         let effects = transaction.final_effects()?;
+        let resident = buffer.admit_resident_install(effects.len())?;
+        if resident.is_some() {
+            // A preceding installer may have fenced after our initial check.
+            self.ensure_open()?;
+        }
         let intent_guard = self.intents.try_acquire(transaction.id(), &effects)?;
         let objects = self.preflight(transaction, buffer, trees, &effects)?;
         self.require_active_status(transaction.id())?;
@@ -182,6 +180,15 @@ impl<'a> OrderedCommitCoordinator<'a> {
             transaction,
             resolved: false,
         };
+        if resident.is_some() {
+            // No page can reach a device, even during a split. Leave the
+            // owner active while readers follow its complete predecessor.
+            self.sync_history(max_required_undo.take())?;
+            for (tree, prepared) in prepared_effects.drain(..) {
+                installer.apply_prepared(tree, buffer, &intent_guard, &prepared)?;
+            }
+        }
+
         let ticket = match self.appender.append_validated(responsibility.transaction) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -201,12 +208,7 @@ impl<'a> OrderedCommitCoordinator<'a> {
             .transaction
             .mark_durable(ticket.decision_lsn())?;
 
-        if let Some(version) = max_required_undo {
-            let durable = self.undo.sync_through(version)?;
-            if let Some(dependencies) = self.page_dependencies {
-                dependencies.advance_undo(durable);
-            }
-        }
+        self.sync_history(max_required_undo)?;
 
         for (tree, prepared) in &prepared_effects {
             let installed = if let Some(dependencies) = self.page_dependencies {
@@ -252,6 +254,16 @@ impl<'a> OrderedCommitCoordinator<'a> {
     #[must_use]
     pub fn is_fenced(&self) -> bool {
         self.runtime_admission.ensure_read_admission().is_err()
+    }
+
+    fn sync_history(&self, required: Option<VersionId>) -> Result<(), OrderedCommitError> {
+        if let Some(version) = required {
+            let durable = self.undo.sync_through(version)?;
+            if let Some(dependencies) = self.page_dependencies {
+                dependencies.advance_undo(durable);
+            }
+        }
+        Ok(())
     }
 
     fn preflight<'b>(
@@ -390,6 +402,8 @@ pub enum OrderedCommitError {
     WriteSet(#[from] FinalWriteSetError),
     #[error(transparent)]
     Intent(#[from] WriteIntentError),
+    #[error(transparent)]
+    Buffer(#[from] BufferError),
     #[error(transparent)]
     BTree(#[from] BTreeError),
     #[error(transparent)]
@@ -646,6 +660,142 @@ mod tests {
                 .expect("new index"),
             super::super::MvccLookup::Found(b"idx-v2".to_vec())
         );
+    }
+
+    #[test]
+    fn resident_admission_refuses_frame_and_split_overflow_before_install() {
+        let buffer = BufferPool::resident(16, 512).unwrap();
+        let tree = BTreeObject::create(descriptor(1), &buffer).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = StoreDirectory::create(directory.path()).unwrap();
+        let undo = UndoStore::create(&store, SyncClass::KernelBarrier).unwrap();
+        let device = Arc::new(MemoryLogDevice::default());
+        let appender =
+            CommitAppender::new(Arc::new(DurableLog::new(device.clone())), CommitSeq::new(0));
+        let statuses = TransactionStatusTable::new();
+        let frontier = VisibilityFrontier::default();
+        let intents = WriteIntentTable::new();
+        let admission = RuntimeAdmission::new();
+        let coordinator = OrderedCommitCoordinator::new(
+            &admission, &appender, &statuses, &frontier, &intents, &undo,
+        );
+
+        // Each entry fits an empty page. Three effects exceed the worst-case
+        // split grant; a 59-byte payload plus envelope, key, tag and slot is
+        // one byte over the resident split limit for this page size.
+        for (id, count, bytes) in [(1, 3, 1), (2, 1, 59)] {
+            let mut tx = coordinator.begin_write(TxnId::new(id)).unwrap();
+            for key in 0u8..count {
+                tx.stage_ordered_put(descriptor(1), vec![key], vec![0; bytes])
+                    .unwrap();
+            }
+            let error = coordinator.commit(&mut tx, &buffer, &[&tree]).unwrap_err();
+            match id {
+                1 => assert!(matches!(
+                    error,
+                    OrderedCommitError::Buffer(BufferError::NoVictim)
+                )),
+                _ => assert!(matches!(
+                    error,
+                    OrderedCommitError::BTree(BTreeError::EntryTooLarge)
+                )),
+            }
+            assert_eq!(tx.phase(), TransactionPhase::Active);
+            assert_eq!(tree.lookup(&buffer, &[0]).unwrap(), BTreeLookup::NotFound);
+            assert!(device.bytes().is_empty());
+            coordinator.abort(&mut tx).unwrap();
+        }
+        let mut tx = coordinator.begin_write(TxnId::new(3)).unwrap();
+        tx.stage_ordered_put(descriptor(1), vec![0], vec![0; 58])
+            .unwrap();
+        coordinator.commit(&mut tx, &buffer, &[&tree]).unwrap();
+        assert_eq!(frontier.snapshot(), CommitSeq::new(1));
+    }
+
+    #[test]
+    fn resident_updates_are_installed_before_sync_and_publish_together() {
+        let buffer = BufferPool::resident(64, 512).unwrap();
+        let rows = BTreeObject::create(descriptor(1), &buffer).unwrap();
+        let index = BTreeObject::create(descriptor(2), &buffer).unwrap();
+        let trees = [&rows, &index];
+        let directory = tempfile::tempdir().unwrap();
+        let store = StoreDirectory::create(directory.path()).unwrap();
+        let undo = UndoStore::create(&store, SyncClass::KernelBarrier).unwrap();
+        let device = Arc::new(BlockingSyncLogDevice::default());
+        let log = Arc::new(DurableLog::new(device.clone()));
+        let appender = CommitAppender::new(log, CommitSeq::new(0));
+        let statuses = TransactionStatusTable::new();
+        let frontier = VisibilityFrontier::default();
+        let intents = WriteIntentTable::new();
+        let admission = RuntimeAdmission::new();
+        let coordinator = OrderedCommitCoordinator::new(
+            &admission, &appender, &statuses, &frontier, &intents, &undo,
+        );
+        let reader = OrderedMvccReader::new(&admission, &statuses, &undo);
+        let stage = |id, value: &[u8]| {
+            let mut tx = coordinator.begin_write(TxnId::new(id)).unwrap();
+            for tree in trees {
+                tx.stage_ordered_put(tree.descriptor(), b"k".to_vec(), value.to_vec())
+                    .unwrap();
+            }
+            tx
+        };
+        let check = |snapshot, expected: &[u8]| {
+            for tree in trees {
+                assert_eq!(
+                    reader.lookup(tree, &buffer, b"k", None, snapshot).unwrap(),
+                    crate::vnext::MvccLookup::Found(expected.to_vec())
+                );
+                let mut scan = reader.range_cursor(tree, b"a", b"z", None, snapshot);
+                assert_eq!(
+                    scan.next_batch(&reader, tree, &buffer, 2).unwrap(),
+                    vec![(b"k".to_vec(), expected.to_vec())]
+                );
+            }
+        };
+        device.release_sync();
+        let old = coordinator
+            .commit(&mut stage(1, b"old"), &buffer, &trees)
+            .unwrap();
+        *device.entered.lock().unwrap() = false;
+        *device.release.lock().unwrap() = false;
+        let mut update = stage(2, b"new");
+        std::thread::scope(|scope| {
+            let commit = scope.spawn(|| coordinator.commit(&mut update, &buffer, &trees));
+            device.wait_until_sync();
+            // Hold the publication gate while the WAL barrier completes.
+            let publication = admission.admit_visibility().unwrap();
+            device.release_sync();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while appender.durable_lsn() == Some(old.lsn) {
+                assert!(Instant::now() < deadline, "WAL barrier did not finish");
+                std::thread::yield_now();
+            }
+            assert_eq!(frontier.snapshot(), old.csn);
+            assert_eq!(
+                statuses.status(TxnId::new(2)).unwrap(),
+                Some(TransactionStatus::Active)
+            );
+            for tree in trees {
+                let BTreeLookup::Found(bytes) = tree.lookup(&buffer, b"k").unwrap() else {
+                    panic!("missing physical head");
+                };
+                let head = MvccRecord::from_bytes(&bytes).unwrap();
+                assert_eq!(head.owner(), RecordOwner::Transaction(TxnId::new(2)));
+                assert_eq!(head.value(), &MvccValue::Inline(b"new".to_vec()));
+                assert!(head.undo_head().is_some());
+                assert!(matches!(
+                    buffer.flush_page(PageKey::new(tree.descriptor().id(), tree.root())),
+                    Err(BufferError::NoBackingDevice)
+                ));
+            }
+            check(frontier.snapshot(), b"old");
+            drop(publication);
+            let position = commit.join().unwrap().unwrap();
+            assert_eq!(position.csn, CommitSeq::new(2));
+        });
+        check(old.csn, b"old");
+        check(frontier.snapshot(), b"new");
     }
 
     #[test]

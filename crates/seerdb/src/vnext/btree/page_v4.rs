@@ -649,6 +649,18 @@ where
     Ok(best)
 }
 
+/// The resident installer admits only entries costing at most a quarter
+/// of usable space. With one extra entry the total is at most 5/4; the
+/// nearest byte-balanced cut differs from half by at most 1/8, leaving
+/// 1/4 for either fence. An overflowing internal page exceeds 3/4 before
+/// splitting, so neither side can consist of a single entry before promotion.
+/// This preserves two children per internal node and bounds tree height.
+pub(super) fn fits_resident_split(page_size: usize, entry: &LeafEntryOwned) -> bool {
+    let limit = page_size.saturating_sub(HEADER_SIZE) / 4;
+    leaf_entry_cost(entry).is_ok_and(|cost| cost <= limit)
+        && SLOT_SIZE + entry.key.len() + 8 <= limit
+}
+
 fn leaf_entry_cost(entry: &LeafEntryOwned) -> Result<usize, PageError> {
     let payload = match &entry.value {
         LeafValueOwned::Inline(value) => value.len(),

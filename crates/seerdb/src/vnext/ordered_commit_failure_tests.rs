@@ -148,7 +148,10 @@ fn clean_append_refusal_disarms_responsibility_without_fencing() {
         panic_on_write: AtomicBool::new(false),
         boundary: Arc::clone(&boundary),
     });
-    let buffer = BufferPool::new(4, 512, pages.clone()).expect("buffer");
+    let buffer = BufferPool::resident(256, 512).expect("buffer");
+    let descriptor =
+        StorageObjectDescriptor::new(StorageObjectId::new(1), ObjectAuthority::Authoritative);
+    let tree = BTreeObject::create(descriptor, &buffer).unwrap();
     let directory = tempfile::tempdir().expect("tempdir");
     let store = StoreDirectory::create(directory.path()).expect("store");
     let undo = UndoStore::create(&store, SyncClass::KernelBarrier).expect("undo");
@@ -170,12 +173,27 @@ fn clean_append_refusal_disarms_responsibility_without_fencing() {
     let coordinator =
         OrderedCommitCoordinator::new(&admission, &appender, &statuses, &frontier, &intents, &undo);
     let mut transaction = coordinator.begin_write(TxnId::new(1)).expect("begin");
+    for key in 0u8..20 {
+        transaction
+            .stage_ordered_put(descriptor, vec![key], vec![7; 24])
+            .unwrap();
+    }
     assert!(matches!(
-        coordinator.commit(&mut transaction, &buffer, &[]),
+        coordinator.commit(&mut transaction, &buffer, &[&tree]),
         Err(OrderedCommitError::Append(
             CommitAppendError::CommitSeqExhausted
         ))
     ));
+    assert_ne!(tree.root(), crate::vnext::PageId::new(0), "split survived");
+    let reader = OrderedMvccReader::new(&admission, &statuses, &undo);
+    for caller in [None, Some(transaction.id())] {
+        let mut scan = reader.range_cursor(&tree, &[0], &[20], caller, frontier.snapshot());
+        assert!(
+            scan.next_batch(&reader, &tree, &buffer, 20)
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(transaction.phase(), TransactionPhase::Aborted);
     assert_eq!(
         statuses.status(transaction.id()).expect("status"),
@@ -253,10 +271,12 @@ fn admitted_commit_cannot_ack_between_runtime_and_frontier_fences() {
 
 #[test]
 fn caught_commit_unwind_fences_before_checkpoint_membership_is_released() {
-    for failure in [
-        FailurePoint::Append,
-        FailurePoint::Sync,
-        FailurePoint::Install,
+    for (failure, resident) in [
+        (FailurePoint::Append, false),
+        (FailurePoint::Sync, false),
+        (FailurePoint::Install, false),
+        (FailurePoint::Append, true),
+        (FailurePoint::Sync, true),
     ] {
         let boundary = Arc::new(PanicBoundary::default());
         let pages = Arc::new(PanicPageIo {
@@ -264,7 +284,12 @@ fn caught_commit_unwind_fences_before_checkpoint_membership_is_released() {
             panic_on_write: AtomicBool::new(false),
             boundary: Arc::clone(&boundary),
         });
-        let buffer = BufferPool::new(4, 512, pages.clone()).expect("buffer");
+        let buffer = if resident {
+            BufferPool::resident(1024, 512)
+        } else {
+            BufferPool::new(4, 512, pages.clone())
+        }
+        .expect("buffer");
         let descriptor =
             StorageObjectDescriptor::new(StorageObjectId::new(1), ObjectAuthority::Authoritative);
         let tree = BTreeObject::create(descriptor, &buffer).expect("tree");
@@ -286,8 +311,8 @@ fn caught_commit_unwind_fences_before_checkpoint_membership_is_released() {
             &admission, &appender, &statuses, &frontier, &intents, &undo,
         );
         let mut transaction = coordinator.begin_write(TxnId::new(1)).expect("begin");
-        // Enough leaves to force dirty-page eviction during structural installation,
-        // after WAL sync has armed the physical I/O panic. Preparation fits in RAM.
+        // Force splits before append in the resident pool, or dirty-page
+        // eviction after sync in the device-backed pool.
         for key in 0u32..64 {
             transaction
                 .stage_ordered_put(descriptor, key.to_be_bytes().to_vec(), vec![7; 24])
@@ -310,6 +335,24 @@ fn caught_commit_unwind_fences_before_checkpoint_membership_is_released() {
                     .expect("commit result");
             });
             boundary.wait_until_entered();
+            if resident {
+                // Stop inside append/sync, before the panic. The split and
+                // tentative heads exist, but another reader sees no rows.
+                assert_ne!(tree.root(), crate::vnext::PageId::new(0));
+                let reader = OrderedMvccReader::new(&admission, &statuses, &undo);
+                let mut scan = reader.range_cursor(&tree, &[], &[255], None, frontier.snapshot());
+                assert!(
+                    scan.next_batch(&reader, &tree, &buffer, 64)
+                        .unwrap()
+                        .is_empty()
+                );
+                let mut other = coordinator.begin_write(TxnId::new(2)).unwrap();
+                assert!(matches!(
+                    coordinator.commit(&mut other, &buffer, &[&tree]),
+                    Err(OrderedCommitError::Buffer(BufferError::ResidentWriterBusy))
+                ));
+                coordinator.abort(&mut other).unwrap();
+            }
             assert_eq!(admission.active_commits().expect("active"), 1);
             scope.spawn(|| {
                 checkpoint_tx

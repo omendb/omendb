@@ -201,11 +201,12 @@ impl Transaction {
         Ok(position)
     }
 
-    /// Mark an append/sync/publication outcome ambiguous. This state cannot be
+    /// Fence an interrupted shared install or ambiguous decision. This state cannot be
     /// aborted or released in-process; reopen/recovery must resolve it.
     pub fn mark_recovery_required(&mut self) -> Result<(), TransactionError> {
         match self.phase {
-            TransactionPhase::Prepared
+            TransactionPhase::Validating
+            | TransactionPhase::Prepared
             | TransactionPhase::WalAppended
             | TransactionPhase::DurableDecision => {
                 self.phase = TransactionPhase::RecoveryRequired;

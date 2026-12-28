@@ -386,9 +386,11 @@ impl TransactionStatusTable {
             } else {
                 RecordVisibility::NewerCommit(csn)
             }),
-            RecordOwner::Transaction(txn) if reader == Some(txn) => Ok(RecordVisibility::Visible),
             RecordOwner::Transaction(txn) => {
                 match self.status(txn)?.ok_or(StatusTableError::UnknownTxn(txn))? {
+                    TransactionStatus::Active if reader == Some(txn) => {
+                        Ok(RecordVisibility::Visible)
+                    }
                     TransactionStatus::Active => Ok(RecordVisibility::Active),
                     TransactionStatus::Aborted => Ok(RecordVisibility::Aborted),
                     TransactionStatus::Committed(csn) if csn <= snapshot => {
