@@ -157,7 +157,7 @@ impl Core {
             .admission
             .admit_commit()
             .map_err(|_| ResidentError::Fenced)?;
-        // A clean refusal before drain is retryable. An unwind, even in
+        // A clean admission refusal is retryable. An unwind, even in
         // reservation, would kill the only worker and must fence the handle.
         let mut group = Group {
             db: self,
@@ -174,8 +174,8 @@ impl Core {
         group.resolved = false;
         self.drain(&mut writer)?;
         group.resolved = true;
-        self.check_capacity(&writer, &prepared)?;
-        writer.reservation.ensure(&self.undo)?;
+        group.check_capacity(&writer, &prepared)?;
+        writer.reservation.ensure(self.wal.as_ref(), &self.undo)?;
         if cancelled() {
             return Err(ResidentError::Cancelled);
         }
@@ -211,7 +211,7 @@ impl Core {
             let grant = if conflict {
                 Err(ResidentError::Busy)
             } else {
-                self.check_capacity(&writer, &batch)
+                group.check_capacity(&writer, &batch)
             };
             if let Err(error) = grant {
                 let _ = reply.send(Err(error));
@@ -238,7 +238,9 @@ impl Core {
         }
         group.finish(prior, end)
     }
+}
 
+impl<'a> Group<'a> {
     fn check_capacity(&self, writer: &Writer, prepared: &Preparation) -> Result<(), ResidentError> {
         writer
             .certify(prepared.reads)
@@ -246,19 +248,42 @@ impl Core {
         if writer.last_owner >= MAX_INSTALLS {
             return Err(ResidentError::Limit);
         }
+        // Prior groups have drained. Each member keeps one status through
+        // publication, even when its page tags have already been folded.
+        let db = self.db;
+        let limits = db.limits;
+        if self.members.len() >= limits.owners {
+            return Err(ResidentError::OwnerPressure);
+        }
+
+        // Each effect may rewrite a path, split every level and promote
+        // a root. A newly created leaf is already on that path. Fold the
+        // first member before reusing its worklist for the second.
+        let effects = prepared.effects.len();
+        let pages = (effects * (2 * db.buffer.resident_level_limit() + 1)).min(FRAMES);
+        if pages > limits.cleanup_pages {
+            return Err(ResidentError::CleanupPressure);
+        }
+
+        // Only this worker can append. A concurrent checkpoint can only
+        // shrink the pinned suffix. The leader's install is already in end,
+        // but its outcome still needs a grant even if it will abort.
+        let floor = db.replay_floor.load(Ordering::Acquire);
+        let end = db.wal.segment().resident_end()?;
+        let pending = redo::install_bytes(pages) + (self.members.len() as u64 + 1) * redo::OUTCOME;
+        if end - floor + pending > limits.pinned_wal_bytes {
+            return Err(ResidentError::WalPressure);
+        }
         let mut create = [false; OBJECTS];
         for effect in &prepared.effects {
             let index = slot(effect.object)?;
-            create[index] = self.objects[index].get().is_none();
+            create[index] = db.objects[index].get().is_none();
         }
         let roots = create.iter().filter(|&&new| new).count();
-        self.buffer
-            .check_resident_capacity(prepared.effects.len(), roots)?;
+        db.buffer.check_resident_capacity(effects, roots)?;
         Ok(())
     }
-}
 
-impl<'a> Group<'a> {
     fn install(
         &mut self,
         writer: &mut Writer,

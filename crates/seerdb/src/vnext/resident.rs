@@ -34,6 +34,30 @@ const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
     sync_class: SyncClass::KernelBarrier,
 };
 
+/// Per-open admission ceilings, independent of the format's lifetime limits.
+/// Smaller budgets can refuse even one write. Recovery and checkpointing
+/// do not require a new installation grant.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidentLimits {
+    /// Active and not-yet-retired statuses. One disables group admission.
+    pub owners: usize,
+    /// Maximum distinct pages awaiting owner resolution.
+    pub cleanup_pages: usize,
+    /// Bytes from the selected checkpoint's replay floor through the
+    /// worst-case end of the proposed installation and all pending outcomes.
+    pub pinned_wal_bytes: u64,
+}
+
+impl Default for ResidentLimits {
+    fn default() -> Self {
+        Self {
+            owners: PREPARATION_SLOTS,
+            cleanup_pages: FRAMES,
+            pinned_wal_bytes: redo::WAL_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentError {
     #[error("resident transaction cancelled before commit")]
@@ -42,6 +66,12 @@ pub enum ResidentError {
     SerializationFailure,
     #[error("resident transaction exceeds object, record or installation limits")]
     Limit,
+    #[error("resident owner budget exhausted")]
+    OwnerPressure,
+    #[error("resident cleanup page budget exhausted")]
+    CleanupPressure,
+    #[error("resident pinned WAL budget exhausted")]
+    WalPressure,
     #[error("resident preparation or installation is busy")]
     Busy,
     #[error("resident store requires reopen")]
@@ -106,14 +136,14 @@ impl ResidentLog for SegmentedFileLogDevice {
 // Reserve the fixed lifetime envelope once per writable handle. A failed
 // second reservation must not repeat the first physical allocation on retry.
 enum Reservation {
-    Wal(Arc<dyn ResidentLog>),
+    Wal,
     Undo,
     Ready,
 }
 
 impl Reservation {
-    fn ensure(&mut self, undo: &UndoStore) -> io::Result<()> {
-        if let Self::Wal(wal) = self {
+    fn ensure(&mut self, wal: &dyn ResidentLog, undo: &UndoStore) -> io::Result<()> {
+        if let Self::Wal = self {
             wal.reserve(None)?;
             *self = Self::Undo;
         }
@@ -179,11 +209,14 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 /// an all-pages split cascade, inside segment zero. Process-loss scope only.
 pub struct ResidentDatabase {
     worker: group::Worker,
-    checkpoint: Mutex<Arc<dyn ResidentLog>>,
+    checkpoint: Mutex<()>,
     core: Arc<Core>,
 }
 
 struct Core {
+    limits: ResidentLimits,
+    wal: Arc<dyn ResidentLog>,
+    replay_floor: AtomicU64,
     #[cfg(test)]
     before_capture: OnceLock<fn(&BufferPool)>,
     buffer: BufferPool,
@@ -202,13 +235,17 @@ struct Core {
 
 impl ResidentDatabase {
     pub fn create(path: &Path) -> Result<Self, ResidentError> {
+        Self::create_with_limits(path, ResidentLimits::default())
+    }
+
+    pub fn create_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
         let store = StoreDirectory::create(path)?;
         let undo = UndoStore::create(&store, CONFIG.sync_class)?;
         let wal = Arc::new(SegmentedFileLogDevice::create(&store, CONFIG)?);
         let base = redo::base(store.incarnation()).to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
-        redo::initialize(&wal)?;
-        Self::assemble(undo, wal, redo::Replay::default())
+        let initial = redo::initialize(&wal)?;
+        Self::assemble(undo, wal, initial, limits)
     }
 
     /// Spill unpinned pages to disposable storage and release their memory.
@@ -226,7 +263,7 @@ impl ResidentDatabase {
     /// prefix. This can include decisions still awaiting live publication.
     /// The bounded resident format retains the full WAL and undo files.
     pub fn checkpoint(&self) -> Result<CommitSeq, ResidentError> {
-        let log = self.checkpoint.try_lock().map_err(|err| match err {
+        let _guard = self.checkpoint.try_lock().map_err(|err| match err {
             std::sync::TryLockError::WouldBlock => ResidentError::Busy,
             std::sync::TryLockError::Poisoned(_) => ResidentError::Fenced,
         })?;
@@ -234,21 +271,31 @@ impl ResidentDatabase {
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        redo::checkpoint(log.segment(), &self.core.undo)
+        let (cut, floor) = redo::checkpoint(self.core.wal.segment(), &self.core.undo)?;
+        // Only a confirmed manifest publication releases replay debt.
+        self.core
+            .replay_floor
+            .store(floor as u64, Ordering::Release);
+        Ok(cut)
     }
 
     pub fn open(path: &Path) -> Result<Self, ResidentError> {
+        Self::open_with_limits(path, ResidentLimits::default())
+    }
+
+    pub fn open_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
         let wal = Arc::new(SegmentedFileLogDevice::open_resident(&store, CONFIG)?);
         let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO))?;
         let recovered = redo::Replay::read(&wal, &undo)?;
-        Self::assemble(undo, wal, recovered)
+        Self::assemble(undo, wal, recovered, limits)
     }
 
     fn assemble(
         mut undo: UndoStore,
         wal: Arc<dyn ResidentLog>,
-        mut replay: redo::Replay,
+        (mut replay, floor): (redo::Replay, usize),
+        limits: ResidentLimits,
     ) -> Result<Self, ResidentError> {
         let spill = Arc::new(spill::Scratch::new(wal.segment()));
         let buffer = BufferPool::spillable(FRAMES, PAGE_BYTES, spill)?;
@@ -264,6 +311,9 @@ impl ResidentDatabase {
         }
         undo.trim_resident_tail(retained)?;
         let core = Arc::new(Core {
+            limits,
+            wal: wal.clone(),
+            replay_floor: AtomicU64::new(floor as u64),
             #[cfg(test)]
             before_capture: OnceLock::new(),
             buffer,
@@ -272,14 +322,14 @@ impl ResidentDatabase {
             window: Mutex::new(group::Window::Idle),
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
-                reservation: Reservation::Wal(wal.clone()),
+                reservation: Reservation::Wal,
                 last_owner,
                 folded: None,
-                changed: Vec::with_capacity(FRAMES),
+                changed: Vec::with_capacity(limits.cleanup_pages.min(FRAMES)),
             }),
             copies: RwLock::new(()),
             undo,
-            appender: CommitAppender::new(Arc::new(DurableLog::new(wal.clone())), cut),
+            appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
             statuses,
             frontier: VisibilityFrontier::new(cut),
             intents: WriteIntentTable::new(),
@@ -288,7 +338,7 @@ impl ResidentDatabase {
         let worker = group::Worker::start(core.clone())?;
         Ok(Self {
             worker,
-            checkpoint: Mutex::new(wal),
+            checkpoint: Mutex::new(()),
             core,
         })
     }

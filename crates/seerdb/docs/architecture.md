@@ -102,6 +102,20 @@ writes per batch and 512 logical 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.
 
+`create_with_limits` and `open_with_limits` accept per-open `ResidentLimits`.
+Admission checks three budgets before each member edits shared pages:
+
+- Owners remain charged until status retirement. With one slot, a joining
+  writer gets `OwnerPressure` and can retry alone.
+- Cleanup reserves a path, a sibling per level and a promoted root per
+  effect, capped at the page limit. Folding the first member frees its
+  worklist for the second. A smaller batch can avoid `CleanupPressure`.
+- Pinned WAL includes bytes since the selected checkpoint's replay floor,
+  the proposed directory and worst-case changed pages, and **all** pending
+  outcomes. Aborting does not refund logged bytes. A successful checkpoint
+  can relieve `WalPressure`, but a crossing installation stays pinned from
+  its first byte. This budget does not reclaim physical segment space.
+
 Before the first installation on each open, the writer asks the filesystem
 to reserve the remaining WAL and undo extents without extending either
 file. The WAL budget covers the empty base and 128 full-directory, all-page

@@ -374,11 +374,15 @@ impl BufferPool {
             .lock()
             .map_err(|_| BufferError::ResidentWriterPoisoned)?;
         debug_assert!(keys.is_empty());
-        keys.extend(
-            pages
-                .iter()
-                .filter_map(|(&key, &changed)| changed.then_some(key)),
-        );
+        for (&key, &changed) in pages.iter() {
+            if changed {
+                // Never grow the worklist beyond its preallocated grant.
+                if keys.len() == keys.capacity() {
+                    return Err(BufferError::NoVictim);
+                }
+                keys.push(key);
+            }
+        }
         keys.sort_unstable();
         Ok(())
     }

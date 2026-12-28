@@ -126,6 +126,19 @@ fn paused_store(
     mpsc::Receiver<usize>,
     mpsc::Sender<()>,
 ) {
+    paused_with_limits(path, point, ResidentLimits::default())
+}
+
+fn paused_with_limits(
+    path: &Path,
+    point: &str,
+    limits: ResidentLimits,
+) -> (
+    ResidentDatabase,
+    Arc<PausedWal>,
+    mpsc::Receiver<usize>,
+    mpsc::Sender<()>,
+) {
     let store = reacquire(path);
     let wal = SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap();
     let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
@@ -140,7 +153,7 @@ fn paused_store(
         reached,
         resume: Mutex::new(paused),
     });
-    let db = ResidentDatabase::assemble(undo, device.clone(), replay).unwrap();
+    let db = ResidentDatabase::assemble(undo, device.clone(), replay, limits).unwrap();
     (db, device, wait, resume)
 }
 
@@ -362,6 +375,7 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
 }
 
 mod certification;
+mod pressure;
 
 #[test]
 fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {

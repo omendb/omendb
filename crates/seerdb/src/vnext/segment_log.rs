@@ -278,19 +278,21 @@ impl SegmentedFileLogDevice {
         self._lease.directory()
     }
 
+    pub(super) fn resident_end(&self) -> io::Result<u64> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("WAL state poisoned"))?;
+        if state.segment != 0 || state.offset > self.config.segment_bytes {
+            return Err(corrupt("expected only resident segment zero"));
+        }
+        Ok(state.offset)
+    }
+
     // Capture only the append boundary under the writer's lock. Segment
     // zero is append-only and retained for this resident store's lifetime.
     pub(super) fn resident_prefix(&self) -> io::Result<Vec<u8>> {
-        let end = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| io::Error::other("WAL state poisoned"))?;
-            if state.segment != 0 || state.offset > self.config.segment_bytes {
-                return Err(corrupt("expected only resident segment zero"));
-            }
-            state.offset
-        };
+        let end = self.resident_end()?;
         let path = segment_path(&self._lease.wal_directory(), 0);
         let mut bytes =
             vec![0; usize::try_from(end).map_err(|_| corrupt("resident WAL too large"))?];

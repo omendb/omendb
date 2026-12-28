@@ -79,7 +79,9 @@ pub use page_image::{ImageLocation, PageImageMetadata};
 pub use page_map::{PageMap, PageMapEntry, PageMapId, PageMapRef};
 pub use page_store::{PageStoreError, PageStoreOperation, PersistentPageIo};
 pub use recovery::{RecoveredTransaction, RecoveryAssembler, RecoveryError};
-pub use resident::{ResidentDatabase, ResidentError, ResidentSnapshot, ResidentWrite};
+pub use resident::{
+    ResidentDatabase, ResidentError, ResidentLimits, ResidentSnapshot, ResidentWrite,
+};
 pub use runtime_admission::{
     CheckpointAdmission, CommitAdmission, RuntimeAdmission, RuntimeAdmissionError,
     RuntimeAdmissionState,

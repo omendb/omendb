@@ -166,7 +166,8 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         synced,
         resume: Mutex::new(paused),
     };
-    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
+        .unwrap();
     let check = |view: &ResidentSnapshot<'_>, value: &[u8]| {
         assert_eq!(
             view.lookup(ROWS, b"r").unwrap(),
@@ -454,7 +455,8 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
         wal,
         calls: Default::default(),
     });
-    let db = ResidentDatabase::assemble(undo, device.clone(), replay).unwrap();
+    let db = ResidentDatabase::assemble(undo, device.clone(), replay, ResidentLimits::default())
+        .unwrap();
     let writes = [put(ROWS, b"r", b"new"), put(INDEX, b"new", b"r")];
     let lengths = || {
         ["wal/wal-00000000.seg", crate::vnext::store::UNDO_FILE_NAME]
@@ -585,7 +587,8 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         wal,
         cancel: cancel.clone(),
     };
-    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+    let db = ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
+        .unwrap();
     drop(store);
     let old = db.snapshot();
     let keys: Vec<_> = (0..24u8).map(|key| [key]).collect();
@@ -760,7 +763,9 @@ fn crash_child() {
             inner: wal,
             point: point.clone(),
         };
-        let db = ResidentDatabase::assemble(undo, Arc::new(device), replay).unwrap();
+        let db =
+            ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
+                .unwrap();
         assert_ne!(point, "seal", "expected an abort seal during recovery");
         db
     };

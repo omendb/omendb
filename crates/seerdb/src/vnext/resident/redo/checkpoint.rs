@@ -28,16 +28,18 @@ pub(super) fn lsn(bytes: &[u8]) -> Result<Lsn, ResidentError> {
 
 pub(in crate::vnext::resident) fn initialize(
     wal: &SegmentedFileLogDevice,
-) -> Result<(), ResidentError> {
+) -> Result<(Replay, usize), ResidentError> {
     let bytes = wal.resident_prefix()?;
     let mut arena = Arena::create(wal)?;
-    publish(wal, &Replay::default(), &bytes, bytes.len(), &mut arena)
+    let state = Replay::default();
+    publish(wal, &state, &bytes, bytes.len(), &mut arena)?;
+    Ok((state, bytes.len()))
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
     wal: &SegmentedFileLogDevice,
     undo: &UndoStore,
-) -> Result<CommitSeq, ResidentError> {
+) -> Result<(CommitSeq, usize), ResidentError> {
     let bytes = wal.resident_prefix()?;
     #[cfg(test)]
     tests::checkpoint::stage("captured");
@@ -50,7 +52,7 @@ pub(in crate::vnext::resident) fn checkpoint(
     validate_map(&state)?;
     wal.sync_through(lsn(&bytes)?)?;
     publish(wal, &state, &bytes, resume, &mut arena)?;
-    Ok(state.cut)
+    Ok((state.cut, resume))
 }
 
 fn validate_map(state: &Replay) -> Result<(), ResidentError> {

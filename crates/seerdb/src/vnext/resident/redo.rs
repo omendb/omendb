@@ -17,10 +17,12 @@ const FORMAT: &[u8] = b"RDB5";
 const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
 const BASE: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
 pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
-pub(super) const INSTALL: u64 =
-    BASE + 16 + OBJECTS as u64 * 32 + FRAMES as u64 * (16 + PAGE_BYTES as u64);
-pub(super) const WAL_BYTES: u64 =
-    crate::vnext::segment_log::WAL_HEADER_BYTES as u64 + BASE + MAX_INSTALLS * (INSTALL + OUTCOME);
+pub(super) const fn install_bytes(pages: usize) -> u64 {
+    BASE + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
+}
+pub(super) const WAL_BYTES: u64 = crate::vnext::segment_log::WAL_HEADER_BYTES as u64
+    + BASE
+    + MAX_INSTALLS * (install_bytes(FRAMES) + OUTCOME);
 
 fn header(store: StoreIncarnation) -> Vec<u8> {
     [FORMAT, store.as_bytes()].concat()
@@ -98,13 +100,13 @@ impl Replay {
     pub(super) fn read(
         wal: &SegmentedFileLogDevice,
         undo: &UndoStore,
-    ) -> Result<Self, ResidentError> {
+    ) -> Result<(Self, usize), ResidentError> {
         let bytes = wal.resident_prefix()?;
         let (mut state, resume) = checkpoint::load(wal, &bytes, undo)?;
         state.advance(&bytes, resume, undo, true)?;
         state.check_tail(undo)?;
         wal.sync_through(checkpoint::lsn(&bytes)?)?;
-        Ok(state)
+        Ok((state, resume))
     }
 
     // Pairs are adjacent. At a temporary boundary pin a crossing
