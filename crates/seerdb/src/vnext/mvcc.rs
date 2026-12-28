@@ -14,7 +14,7 @@ use std::sync::RwLock;
 
 const RECORD_MAGIC: [u8; 4] = *b"OMV1";
 const RECORD_VERSION: u8 = 2;
-const RECORD_HEADER_SIZE: usize = 40;
+pub(super) const RECORD_HEADER_SIZE: usize = 40;
 const OWNER_TRANSACTION: u8 = 1;
 const OWNER_FROZEN: u8 = 2;
 const OWNER_ABORTED: u8 = 3;

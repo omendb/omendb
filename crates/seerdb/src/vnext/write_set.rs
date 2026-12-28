@@ -58,6 +58,38 @@ impl FinalEffect {
     }
 }
 
+/// Private physical input has no transaction identity until the writer grant.
+/// Preserve the last input ordinal even when earlier writes were superseded.
+pub(super) struct PrivateEffect {
+    pub object: StorageObjectId,
+    pub ordinal: u32,
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+impl PrivateEffect {
+    pub fn bind(self, owner: TxnId) -> FinalEffect {
+        let mutation = match self.value {
+            Some(value) => {
+                LoggedMutation::ordered_put(owner, self.ordinal, self.object, self.key, value)
+            }
+            None => LoggedMutation::ordered_delete(owner, self.ordinal, self.object, self.key),
+        };
+        FinalEffect { mutation }
+    }
+}
+
+/// Shared reduction for private physical input and verified logical WAL.
+pub(super) fn final_indices<'a>(
+    keys: impl Iterator<Item = (StorageObjectId, &'a [u8])>,
+) -> impl Iterator<Item = usize> {
+    let mut last = BTreeMap::new();
+    for (index, key) in keys.enumerate() {
+        last.insert(key, index);
+    }
+    last.into_values()
+}
+
 /// Rejection while validating and normalizing one transaction's mutation list.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
 pub enum FinalWriteSetError {
@@ -87,8 +119,6 @@ pub fn normalize_final_effects(
     if txn_id.get() == 0 {
         return Err(FinalWriteSetError::ReservedTransaction);
     }
-    let mut final_by_key: BTreeMap<(StorageObjectId, Vec<u8>), LoggedMutation> = BTreeMap::new();
-
     for (index, mutation) in mutations.iter().enumerate() {
         let expected = u32::try_from(index).map_err(|_| FinalWriteSetError::TooManyMutations)?;
         if mutation.ordinal() != expected {
@@ -104,16 +134,15 @@ pub fn normalize_final_effects(
                 ordinal: mutation.ordinal(),
             });
         }
-        final_by_key.insert(
-            (mutation.object(), mutation.key().to_vec()),
-            mutation.clone(),
-        );
     }
 
-    Ok(final_by_key
-        .into_values()
-        .map(|mutation| FinalEffect { mutation })
-        .collect())
+    Ok(
+        final_indices(mutations.iter().map(|m| (m.object(), m.key())))
+            .map(|index| FinalEffect {
+                mutation: mutations[index].clone(),
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

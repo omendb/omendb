@@ -123,18 +123,15 @@ impl<'a> OrderedCommitCoordinator<'a> {
         buffer: &BufferPool,
         trees: &[&BTreeObject],
     ) -> Result<CommitPosition, OrderedCommitError> {
-        self.commit_with_images(transaction, buffer, trees, || Ok(None))
+        self.commit_with_images(transaction, buffer, trees, None)
     }
 
-    pub(super) fn commit_with_images<'cancel>(
+    pub(super) fn commit_with_images(
         &self,
         transaction: &mut Transaction,
         buffer: &BufferPool,
         trees: &[&BTreeObject],
-        capture: impl FnOnce() -> Result<
-            Option<(Vec<u8>, &'cancel std::sync::atomic::AtomicBool)>,
-            OrderedCommitError,
-        >,
+        physical: Option<super::resident::PhysicalInstall<'_>>,
     ) -> Result<CommitPosition, OrderedCommitError> {
         self.ensure_open()?;
         let _runtime_admission = self.runtime_admission.admit_commit()?;
@@ -142,20 +139,29 @@ impl<'a> OrderedCommitCoordinator<'a> {
             return Err(OrderedCommitError::WrongPhase(transaction.phase()));
         }
 
-        let effects = transaction.final_effects()?;
+        let logical;
+        let effects = if let Some(plan) = &physical {
+            // Only the resident runtime can construct this input. It already
+            // checked every record before binding effects to the installer.
+            assert!(buffer.is_resident_only() && transaction.mutations().is_empty());
+            plan.effects
+        } else {
+            logical = transaction.final_effects()?;
+            &logical
+        };
         let resident = buffer.admit_resident_install(effects.len())?;
         if resident.is_some() {
             // A preceding installer may have fenced after our initial check.
             self.ensure_open()?;
         }
-        let intent_guard = self.intents.try_acquire(transaction.id(), &effects)?;
-        let objects = self.preflight(transaction, buffer, trees, &effects)?;
+        let intent_guard = self.intents.try_acquire(transaction.id(), effects)?;
+        let objects = self.preflight(buffer, trees, effects, physical.is_some())?;
         self.require_active_status(transaction.id())?;
 
         let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
         let mut prepared_effects = Vec::with_capacity(effects.len());
         let mut max_required_undo = None;
-        for effect in &effects {
+        for effect in effects {
             let tree = objects
                 .get(&effect.object())
                 .copied()
@@ -202,9 +208,8 @@ impl<'a> OrderedCommitCoordinator<'a> {
             }
         }
 
-        let digest = if resident.is_some()
-            && let Some((images, cancel)) = capture()?
-        {
+        let digest = if let Some(plan) = physical {
+            let (images, cancel) = plan.capture()?;
             let owner = responsibility.transaction.id();
             let digest = crc32c::crc32c(&images);
             self.appender
@@ -310,10 +315,10 @@ impl<'a> OrderedCommitCoordinator<'a> {
 
     fn preflight<'b>(
         &self,
-        transaction: &Transaction,
         buffer: &BufferPool,
         trees: &[&'b BTreeObject],
         effects: &[FinalEffect],
+        sizes_checked: bool,
     ) -> Result<HashMap<StorageObjectId, &'b BTreeObject>, OrderedCommitError> {
         let mut objects = HashMap::with_capacity(trees.len());
         for tree in trees {
@@ -331,12 +336,15 @@ impl<'a> OrderedCommitCoordinator<'a> {
                 .get(&effect.object())
                 .copied()
                 .ok_or(OrderedCommitError::MissingObject(effect.object()))?;
+            if sizes_checked {
+                continue;
+            }
             let value = match effect.kind() {
                 super::MutationKind::OrderedPut => MvccValue::Inline(effect.value().to_vec()),
                 super::MutationKind::OrderedDelete => MvccValue::Tombstone,
             };
-            let encoded = MvccRecord::installed(transaction.id(), effect.ordinal(), None, value)
-                .to_bytes()?;
+            let encoded =
+                MvccRecord::installed(effect.txn_id(), effect.ordinal(), None, value).to_bytes()?;
             tree.preflight_inline_upsert(buffer, effect.key(), &encoded)?;
         }
         Ok(objects)

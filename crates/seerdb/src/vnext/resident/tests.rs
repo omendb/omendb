@@ -183,6 +183,14 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         let writer = scope.spawn(|| update(&db));
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         check(&db.snapshot(), b"old");
+        // A stalled flush owns installation, not all preparation capacity.
+        let cancel = AtomicBool::new(false);
+        let batch = db.prepare(&[put(ROWS, b"x", b"later")], &cancel).unwrap();
+        assert!(matches!(
+            db.install(batch, &cancel),
+            Err(ResidentError::Busy)
+        ));
+        assert_eq!(db.preparing.load(Ordering::Acquire), 1);
         resume.send(()).unwrap();
         writer.join().unwrap();
     });
@@ -192,6 +200,114 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     drop(store);
     let db = reopen(dir.path()).unwrap();
     check(&db.snapshot(), b"new");
+}
+
+#[test]
+fn paused_private_batch_observes_intervening_creation_and_history() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    let (ready, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let db_ref = &db;
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let mut value = b"new".to_vec();
+            let batch = db_ref
+                .prepare(
+                    &[
+                        put(ROWS, b"r", b"superseded"),
+                        put(INDEX, b"new", b"r"),
+                        ResidentWrite {
+                            object: INDEX,
+                            key: b"old",
+                            value: None,
+                        },
+                        put(ROWS, b"r", &value),
+                    ],
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(batch.effects.len(), 3);
+            value.fill(0);
+            ready.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            db_ref.install(batch, &cancel).unwrap()
+        });
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(db.writer.try_lock().unwrap().last_owner, 0);
+        assert_eq!(db.statuses.status(TxnId::new(1)).unwrap(), None);
+        assert!(db.objects.iter().all(|slot| slot.get().is_none()));
+        seed(&db);
+        let old = db.snapshot();
+        assert_eq!(old.cut().get(), 1);
+        resume.send(()).unwrap();
+        assert_eq!(pending.join().unwrap().csn.get(), 2);
+        assert_eq!(
+            old.lookup(ROWS, b"r").unwrap(),
+            MvccLookup::Found(b"old".to_vec())
+        );
+        assert_eq!(
+            old.range(INDEX, b"", b"z").unwrap(),
+            vec![(b"old".to_vec(), b"r".to_vec())]
+        );
+    });
+    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"new".to_vec())
+    );
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    check_recovered_pair(&db, 2, false, false);
+    for (object, key, ordinal) in [
+        (ROWS, b"r".as_slice(), 3),
+        (INDEX, b"new", 1),
+        (INDEX, b"old", 2),
+    ] {
+        recovered_head(
+            &db,
+            object,
+            key,
+            RecordOwner::Frozen(CommitSeq::new(2)),
+            InstallIdentity::new(TxnId::new(2), ordinal),
+        );
+    }
+}
+
+#[test]
+fn private_credits_return_on_refusal_cancellation_and_unwind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    let writes = [put(ROWS, b"r", b"ok")];
+    let cancel = AtomicBool::new(false);
+    let held = db.prepare(&writes, &cancel).unwrap();
+    let second = db.prepare(&writes, &cancel).unwrap();
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Busy)));
+    drop(second);
+    assert!(matches!(
+        db.commit(&[put(ROWS, b"r", &[1; 59]), put(ROWS, b"r", b"ok")]),
+        Err(ResidentError::Tree(BTreeError::EntryTooLarge))
+    ));
+    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
+    let pending = db.prepare(&writes, &cancel).unwrap();
+    let result = std::panic::catch_unwind(move || {
+        let _batch = pending;
+        panic!("caller exited before installation");
+    });
+    assert!(result.is_err());
+    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
+    cancel.store(true, Ordering::Release);
+    assert!(matches!(
+        db.install(held, &cancel),
+        Err(ResidentError::Cancelled)
+    ));
+    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
+    assert!(db.objects.iter().all(|slot| slot.get().is_none()));
+    assert_eq!(db.writer.try_lock().unwrap().last_owner, 0);
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 1);
 }
 
 #[test]
@@ -384,9 +500,10 @@ fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
             other => panic!("unexpected admission result {other:?}"),
         }
     }
-    let last = db
-        .commit(&[put(ROWS, &inserted.to_be_bytes(), b"last")])
-        .unwrap();
+    // The same input count now needs only one physical split grant.
+    let key = inserted.to_be_bytes();
+    let repeated: Vec<_> = (0..MAX_WRITES).map(|_| put(ROWS, &key, b"last")).collect();
+    let last = db.commit(&repeated).unwrap();
     assert_eq!(last.csn.get(), inserted as u64 / MAX_WRITES as u64 + 1);
     drop(db);
     let db = reopen(dir.path()).unwrap();

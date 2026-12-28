@@ -13,13 +13,14 @@ use durable_fs::SyncClass;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
 
 const FRAMES: usize = 512;
 const PAGE_BYTES: usize = 512;
 const OBJECTS: usize = 32;
 const MAX_WRITES: usize = 32;
+const PREPARATION_SLOTS: usize = 2;
 const MAX_INSTALLS: u64 = 128;
 // At most one before-image per input effect. Even a failed installation
 // owns its slot until recovery trims any unreferenced tail.
@@ -38,7 +39,7 @@ pub enum ResidentError {
     Cancelled,
     #[error("resident transaction exceeds object, record or installation limits")]
     Limit,
-    #[error("resident writer is busy")]
+    #[error("resident preparation or installation is busy")]
     Busy,
     #[error("resident store requires reopen")]
     Fenced,
@@ -116,6 +117,36 @@ impl Reservation {
     }
 }
 
+// Each slot covers a full private batch through submission. Dropping a
+// preparer cannot abandon an owner, snapshot, intent or frame reservation.
+struct Preparation<'a> {
+    effects: Vec<write_set::PrivateEffect>,
+    _slot: PreparationSlot<'a>,
+}
+
+struct PreparationSlot<'a>(&'a AtomicUsize);
+
+impl Drop for PreparationSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The only input that can bypass logical WAL normalization. Construction
+/// stays with the resident runtime and its exclusive writer grant.
+pub(super) struct PhysicalInstall<'a> {
+    pub effects: &'a [FinalEffect],
+    db: &'a ResidentDatabase,
+    writer: &'a mut Writer,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> PhysicalInstall<'a> {
+    pub fn capture(self) -> Result<(Vec<u8>, &'a AtomicBool), OrderedCommitError> {
+        Ok((redo::capture(self.db, self.writer)?, self.cancel))
+    }
+}
+
 struct Writer {
     reservation: Reservation,
     last_owner: u64,
@@ -141,6 +172,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 pub struct ResidentDatabase {
     buffer: BufferPool,
     objects: Directory,
+    preparing: AtomicUsize,
     writer: Mutex<Writer>,
     copies: RwLock<()>,
     undo: UndoStore,
@@ -190,6 +222,7 @@ impl ResidentDatabase {
         Ok(Self {
             buffer,
             objects,
+            preparing: AtomicUsize::new(0),
             writer: Mutex::new(Writer {
                 reservation: Reservation::Wal(wal.clone()),
                 last_owner,
@@ -249,11 +282,73 @@ impl ResidentDatabase {
         self.commit_cancellable(writes, &AtomicBool::new(false))
     }
 
-    /// Check cancellation at admission and after physical installation. Once
-    /// decision submission begins, cancellation cannot revoke a commit.
+    /// Up to two callers may prepare private batches concurrently. Installation
+    /// remains exclusive and nonblocking on contention. Check cancellation at
+    /// preparation, installation admission and before decision submission.
     pub fn commit_cancellable(
         &self,
         writes: &[ResidentWrite<'_>],
+        cancel: &AtomicBool,
+    ) -> Result<CommitPosition, ResidentError> {
+        let prepared = self.prepare(writes, cancel)?;
+        self.install(prepared, cancel)
+    }
+
+    fn prepare(
+        &self,
+        writes: &[ResidentWrite<'_>],
+        cancel: &AtomicBool,
+    ) -> Result<Preparation<'_>, ResidentError> {
+        self.admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ResidentError::Cancelled);
+        }
+        if writes.is_empty() || writes.len() > MAX_WRITES {
+            return Err(ResidentError::Limit);
+        }
+        #[allow(deprecated, reason = "try_update is unavailable on Rust 1.89")]
+        self.preparing
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |used| {
+                (used < PREPARATION_SLOTS).then_some(used + 1)
+            })
+            .map_err(|_| ResidentError::Busy)?;
+        let credit = PreparationSlot(&self.preparing);
+        // The envelope is fixed-width for every owner, ordinal and undo ID.
+        // Validate even superseded inputs without inventing a provisional ID.
+        let scratch = [0u8; PAGE_BYTES];
+        for write in writes {
+            slot(write.object)?;
+            let len = write.value.map_or(0, <[u8]>::len);
+            if write.key.len() > PAGE_BYTES || len > PAGE_BYTES {
+                return Err(ResidentError::Limit);
+            }
+            let encoded = scratch
+                .get(..mvcc::RECORD_HEADER_SIZE + len)
+                .ok_or(BTreeError::EntryTooLarge)?;
+            BTreeObject::check_inline(&self.buffer, write.key, encoded)?;
+        }
+        let effects = write_set::final_indices(writes.iter().map(|w| (w.object, w.key)))
+            .map(|index| {
+                let write = &writes[index];
+                write_set::PrivateEffect {
+                    object: write.object,
+                    ordinal: index as u32,
+                    key: write.key.to_vec(),
+                    value: write.value.map(<[u8]>::to_vec),
+                }
+            })
+            .collect();
+        Ok(Preparation {
+            effects,
+            _slot: credit,
+        })
+    }
+
+    fn install(
+        &self,
+        prepared: Preparation<'_>,
         cancel: &AtomicBool,
     ) -> Result<CommitPosition, ResidentError> {
         let mut writer = self.writer.try_lock().map_err(|error| match error {
@@ -267,28 +362,28 @@ impl ResidentDatabase {
             return Err(ResidentError::Cancelled);
         }
         let next = writer.last_owner + 1;
-        if writes.is_empty() || writes.len() > MAX_WRITES || next > MAX_INSTALLS {
+        if next > MAX_INSTALLS {
             return Err(ResidentError::Limit);
         }
         let owner = TxnId::new(next);
+        // All shared observations are made here, not at preparation time.
         let mut create = [false; OBJECTS];
-        for write in writes {
-            let index = slot(write.object)?;
+        for effect in &prepared.effects {
+            let index = slot(effect.object)?;
             create[index] = self.objects[index].get().is_none();
-            if write.key.len() > PAGE_BYTES || write.value.is_some_and(|v| v.len() > PAGE_BYTES) {
-                return Err(ResidentError::Limit);
-            }
-            let value = write
-                .value
-                .map_or(MvccValue::Tombstone, |v| MvccValue::Inline(v.to_vec()));
-            let encoded = MvccRecord::installed(owner, 0, None, value)
-                .to_bytes()
-                .map_err(OrderedCommitError::from)?;
-            BTreeObject::check_inline(&self.buffer, write.key, &encoded)?;
         }
         let roots = create.iter().filter(|&&new| new).count();
-        self.buffer.check_resident_capacity(writes.len(), roots)?;
+        self.buffer
+            .check_resident_capacity(prepared.effects.len(), roots)?;
+        let effects: Vec<_> = prepared
+            .effects
+            .into_iter()
+            .map(|effect| effect.bind(owner))
+            .collect();
         writer.reservation.ensure(&self.undo)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ResidentError::Cancelled);
+        }
         let mut attempt = Installation {
             db: self,
             resolved: false,
@@ -304,9 +399,9 @@ impl ResidentDatabase {
             &self.undo,
         );
         let mut tx = coordinator.begin_write(owner)?;
-        for write in writes {
-            let object = descriptor(write.object);
-            let entry = &self.objects[slot(write.object)?];
+        for effect in &effects {
+            let object = descriptor(effect.object());
+            let entry = &self.objects[slot(effect.object())?];
             if let Some(obj) = entry.get() {
                 if obj.creator.load(Ordering::Acquire) == 0 {
                     obj.creator.store(PENDING | next, Ordering::Release);
@@ -320,11 +415,6 @@ impl ResidentDatabase {
                     })
                     .map_err(|_| ResidentError::Fenced)?;
             }
-            match write.value {
-                Some(value) => tx.stage_ordered_put(object, write.key.to_vec(), value.to_vec()),
-                None => tx.stage_ordered_delete(object, write.key.to_vec()),
-            }
-            .map_err(OrderedCommitError::from)?;
         }
         let trees: Vec<_> = self
             .objects
@@ -332,9 +422,13 @@ impl ResidentDatabase {
             .filter_map(OnceLock::get)
             .map(|obj| &obj.tree)
             .collect();
-        let result = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, || {
-            Ok(Some((redo::capture(self, &mut writer)?, cancel)))
-        });
+        let plan = PhysicalInstall {
+            effects: &effects,
+            db: self,
+            writer: &mut writer,
+            cancel,
+        };
+        let result = coordinator.commit_with_images(&mut tx, &self.buffer, &trees, Some(plan));
         match result {
             Ok(position) => {
                 attempt.resolved = true;

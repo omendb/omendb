@@ -38,10 +38,16 @@ for readers holding raw copies, not for snapshots. Replay resolves each
 installation in turn and starts with no live statuses. It still reads the
 bounded WAL segment into memory.
 
-RDB3 allows one writer, 128 installations including aborts, 32 objects,
-32 inline writes per installation and 512 resident 512-byte pages. A
-write reserves new object roots plus one sibling per level (at most ten)
-and a new root per effect. A smaller batch may fit after a refusal.
+Two callers can prepare bounded private batches concurrently. Preparation
+checks every input and copies the last write per object and key, preserving
+its original ordinal. It takes no snapshot or installation ID. One installer
+checks the current directory and frame budget and reads predecessors at
+the then-visible cut. Contention returns `Busy`; there is no group flush.
+
+RDB3 allows 128 installations including aborts, 32 objects, 32 inline
+writes per batch and 512 resident 512-byte pages. Admission reserves new
+object roots plus one sibling per level (at most ten) and a new root per
+distinct effect. A smaller batch may fit after a refusal.
 
 Before the first installation on each open, the writer asks the filesystem
 to reserve the remaining WAL and undo extents without extending either

@@ -73,10 +73,11 @@ impl CommitAppender {
             return Err(CommitAppendError::WrongPhase(transaction.phase()));
         }
 
-        // The integrated coordinator consumes this same normalized view for
-        // intents and installation. The append primitive validates it here too
-        // so standalone use cannot write a WAL stream recovery must reject.
-        let _ = transaction.final_effects()?;
+        // Standalone logical append must validate the original stream.
+        // Physical decisions bind already installed images, not mutations.
+        if installation_digest.is_none() {
+            let _ = transaction.final_effects()?;
+        }
 
         let mut lane = self
             .lane
