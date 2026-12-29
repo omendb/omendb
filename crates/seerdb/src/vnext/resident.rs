@@ -196,6 +196,7 @@ struct Writer {
     // these marks before certifying the next member, not at publication.
     last_write: [CommitSeq; OBJECTS],
     reservation: Reservation,
+    checkpoint_reserve: Option<std::fs::File>,
     epoch_limit: u64,
     last_owner: u64,
     // A group's first member is already folded into the pages, but an
@@ -296,7 +297,7 @@ impl ResidentDatabase {
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        let (cut, floor) = redo::checkpoint(self.core.wal.segment(), &self.core.undo, bytes)?;
+        let (cut, floor) = redo::checkpoint(&self.core, bytes)?;
         // Only a confirmed manifest publication releases replay debt.
         self.core
             .replay_floor
@@ -363,6 +364,7 @@ impl ResidentDatabase {
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
                 reservation: Reservation::Wal,
+                checkpoint_reserve: None,
                 epoch_limit: replay.start_owner + MAX_INSTALLS,
                 last_owner,
                 folded: None,

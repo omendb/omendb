@@ -156,7 +156,11 @@ fn folding_reuses_cleanup_space_but_abort_keeps_wal_debt() {
         assert_eq!(db.core.statuses.status(TxnId::new(id)).unwrap(), None);
     }
     assert_eq!(old.lookup(ROWS, b"s").unwrap(), MvccLookup::NotFound);
+    // Even with pinned WAL exhausted and no new checkpoint extents
+    // available, the admitted group owns a complete replacement.
+    super::super::checkpoint::DENY_EXTENTS.set(true);
     assert_eq!(db.checkpoint().unwrap().get(), 2);
+    super::super::checkpoint::DENY_EXTENTS.set(false);
     assert_eq!(db.commit(&retry).unwrap().csn.get(), 3);
     drop(device);
     drop(db);

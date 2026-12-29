@@ -3,8 +3,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 thread_local! {
+    pub(in crate::vnext::resident) static DENY_EXTENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERRUPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-    static PAUSE: std::cell::Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
+    static PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
+}
+
+struct Pause {
+    at: &'static str,
+    notify: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
 }
 
 pub(in crate::vnext::resident) fn stage(name: &str) {
@@ -12,20 +19,153 @@ pub(in crate::vnext::resident) fn stage(name: &str) {
         INTERRUPT.set(None);
         panic!("interrupted checkpoint at {name}");
     }
-    if name == "captured"
-        && let Some((notify, resume)) = PAUSE.take()
-    {
-        notify.send(()).unwrap();
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    if let Some(pause) = PAUSE.take() {
+        if pause.at == name {
+            pause.notify.send(()).unwrap();
+            pause.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        } else {
+            PAUSE.set(Some(pause));
+        }
     }
     if std::env::var("SEER_RESIDENT_CRASH_POINT").is_ok_and(|point| {
         point
             .strip_prefix("checkpoint-")
+            .or_else(|| point.strip_prefix("protected-"))
             .or_else(|| point.strip_prefix("recycle-"))
             .or_else(|| point.strip_prefix("rotate-"))
             == Some(name)
     }) {
         exit(42);
+    }
+}
+
+#[test]
+fn standing_grant_covers_the_next_checkpoint_but_not_a_second_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let spare = path.join("resident.reserve");
+    let selected = path.join("resident.base");
+    let before = fs::read(&selected).unwrap();
+    let writes = [put(ROWS, b"r", b"old")];
+    let end = db.core.wal.segment().resident_end().unwrap();
+    fs::create_dir(&spare).unwrap();
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Io(_))));
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, 0);
+    assert_eq!(db.core.wal.segment().resident_end().unwrap(), end);
+    assert_eq!(db.snapshot().created_at(ROWS).unwrap(), None);
+    assert_eq!(fs::read(&selected).unwrap(), before);
+    fs::remove_dir(&spare).unwrap();
+    seed(&db);
+    let old = db.reader();
+    update(&db);
+    // A budget refusal must not consume the standing grant. The subsequent
+    // full checkpoint must not need another reservation, even for images.
+    DENY_EXTENTS.set(true);
+    assert!(matches!(
+        db.checkpoint_with_budget(0),
+        Err(ResidentError::CopyPressure { .. })
+    ));
+    assert!(spare.is_file());
+    assert_eq!(db.checkpoint().unwrap().get(), 2);
+    assert!(!spare.exists());
+    assert!(
+        matches!(db.checkpoint(), Err(ResidentError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+    );
+    DENY_EXTENTS.set(false);
+
+    // The next group cannot edit shared state until it has replaced the
+    // grant, even though WAL and undo have already been reserved.
+    let history = db.core.undo.durable_version();
+    fs::create_dir(&spare).unwrap();
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Io(_))));
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, 2);
+    assert_eq!(db.core.undo.durable_version(), history);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"new".to_vec())
+    );
+    fs::remove_dir(&spare).unwrap();
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 3);
+    db.rotate(u64::MAX).unwrap();
+    DENY_EXTENTS.set(true);
+    assert_eq!(db.checkpoint().unwrap().get(), 3);
+    DENY_EXTENTS.set(false);
+    assert_eq!(
+        old.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    drop(old);
+    drop(db);
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 3);
+}
+
+#[test]
+fn a_new_writer_rearms_while_the_previous_grant_is_being_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    let spare = path.join("resident.reserve");
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let handle = &db;
+        let build = scope.spawn(move || {
+            PAUSE.set(Some(Pause {
+                at: "created",
+                notify,
+                resume: paused,
+            }));
+            handle.checkpoint().unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(path.join("resident.build").is_file());
+        fs::create_dir(&spare).unwrap();
+        assert!(matches!(
+            db.commit(&[put(ROWS, b"r", b"bad")]),
+            Err(ResidentError::Io(_))
+        ));
+        assert_eq!(db.core.writer.lock().unwrap().last_owner, 1);
+        fs::remove_dir(&spare).unwrap();
+        update(&db);
+        assert!(spare.is_file());
+        resume.send(()).unwrap();
+        assert_eq!(build.join().unwrap().get(), 1);
+    });
+    assert!(spare.is_file());
+    DENY_EXTENTS.set(true);
+    assert_eq!(db.checkpoint().unwrap().get(), 2);
+    DENY_EXTENTS.set(false);
+    drop(db);
+    check_recovered_pair(&reopen(path).unwrap(), 2, false, false);
+}
+
+#[test]
+fn interrupted_reserve_transfer_never_selects_scratch_or_loses_the_suffix() {
+    for point in ["created", "images-synced", "synced", "renamed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        seed(&db);
+        db.checkpoint().unwrap();
+        let prior = fs::read(path.join("resident.base")).unwrap();
+        drop(db);
+        crash(path, &format!("protected-{point}"));
+        assert_eq!(
+            fs::read(path.join("resident.base")).unwrap() == prior,
+            point != "renamed"
+        );
+        assert!(!path.join("resident.reserve").exists());
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        check_recovered_pair(&db, 2, false, false);
+        db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
+            .unwrap();
+        assert!(path.join("resident.reserve").is_file());
+        assert_eq!(db.checkpoint().unwrap().get(), 3);
+        drop(db);
+        check_recovered_pair(&reopen(path).unwrap(), 2, false, true);
     }
 }
 
@@ -82,7 +222,11 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
     std::thread::scope(|scope| {
         let handle = &db;
         let checkpoint = scope.spawn(move || {
-            PAUSE.set(Some((notify, paused)));
+            PAUSE.set(Some(Pause {
+                at: "captured",
+                notify,
+                resume: paused,
+            }));
             handle.checkpoint().unwrap()
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -95,6 +239,9 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
         assert!(db.trim_cache().unwrap() > 2);
         resume.send(()).unwrap();
         assert_eq!(checkpoint.join().unwrap().get(), 1);
+        // The later commits are outside this frozen cut. Their checkpoint
+        // reserve cannot have been consumed by the older build.
+        assert!(dir.path().join("resident.reserve").is_file());
     });
     assert_eq!(
         old.lookup(ROWS, b"r").unwrap(),
@@ -240,7 +387,10 @@ fn incremental_images_keep_clean_pages_and_reuse_only_unselected_slots() {
     seed(&db);
     db.checkpoint().unwrap();
     let initial = fs::read(&path).unwrap();
-    assert_eq!(initial.len(), IMAGE_FILE_HEADER_SIZE + 2 * size);
+    assert_eq!(initial.len(), IMAGE_FILE_HEADER_SIZE + 2 * FRAMES * size);
+    let index = IMAGE_FILE_HEADER_SIZE + size;
+    let after_index = index + size;
+    assert!(initial[after_index..].iter().all(|&b| b == 0));
     let old = db.snapshot();
     for n in 2..=10u8 {
         db.commit(&[put(ROWS, b"r", &[n])]).unwrap();
@@ -248,13 +398,15 @@ fn incremental_images_keep_clean_pages_and_reuse_only_unselected_slots() {
         let images = fs::read(&path).unwrap();
         // The index remains at its initial location. Two alternating row
         // slots suffice even with a reader at the first cut.
-        assert_eq!(images.len(), initial.len() + size);
+        assert_eq!(images.len(), initial.len());
+        assert_eq!(&images[index..after_index], &initial[index..after_index]);
         assert_eq!(
-            &images[initial.len() - size..initial.len()],
-            &initial[initial.len() - size..]
+            &images[after_index + size..],
+            &initial[after_index + size..]
         );
         if n == 2 {
-            assert!(images.starts_with(&initial));
+            assert_eq!(&images[..after_index], &initial[..after_index]);
+            assert_ne!(&images[after_index..], &initial[after_index..]);
         }
         db.checkpoint().unwrap();
         assert_eq!(fs::read(&path).unwrap(), images);
@@ -310,11 +462,13 @@ fn unselected_torn_image_is_reusable_but_a_selected_image_is_mandatory() {
     let db = ResidentDatabase::create(path).unwrap();
     seed(&db);
     db.checkpoint().unwrap();
-    let before = fs::read(&images).unwrap();
+    let size = crate::vnext::page_image::page_image_bytes(PAGE_BYTES as u32).unwrap() as usize;
+    let selected_end = crate::vnext::page_image::IMAGE_FILE_HEADER_SIZE + 2 * size;
+    let before = fs::read(&images).unwrap()[..selected_end].to_vec();
     update(&db);
     drop(db);
     crash(path, "checkpoint-image");
-    let torn = fs::metadata(&images).unwrap().len() - 1;
+    let torn = (selected_end + size - 1) as u64;
     fs::OpenOptions::new()
         .write(true)
         .open(&images)
@@ -328,7 +482,7 @@ fn unselected_torn_image_is_reusable_but_a_selected_image_is_mandatory() {
     drop(db);
     let mut valid = fs::read(&images).unwrap();
     assert!(valid.starts_with(&before));
-    *valid.last_mut().unwrap() ^= 1;
+    valid[selected_end + size - 1] ^= 1;
     fs::write(&images, &valid).unwrap();
     assert!(matches!(
         reopen(path),

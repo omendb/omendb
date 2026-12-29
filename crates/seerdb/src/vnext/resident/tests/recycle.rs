@@ -364,8 +364,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
         len(&segment_path(&wal, 1))
             + len(&undo_store::epoch_path(path, 1))
             + len(&path.join("resident.base"))
-            + len(&path.join("resident.images"))
-            - images.len() as u64
+            + 2 * crate::vnext::page_image::page_image_bytes(PAGE_BYTES as u32).unwrap()
     );
     assert_eq!(rotate(0).unwrap().get(), 5);
     let db = reopen(path).unwrap();

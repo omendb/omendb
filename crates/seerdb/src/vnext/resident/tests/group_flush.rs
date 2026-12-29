@@ -206,8 +206,13 @@ pub(super) fn run(path: &Path, point: &str) {
         let Err(ResidentError::CopyPressure { required }) = db.checkpoint_with_budget(0) else {
             panic!("expected copy pressure");
         };
+        super::checkpoint::DENY_EXTENTS.set(true);
+        assert!(matches!(db.checkpoint_with_budget(required),
+            Err(ResidentError::Io(e)) if e.kind() == io::ErrorKind::StorageFull));
+        super::checkpoint::DENY_EXTENTS.set(false);
         assert_eq!(db.core.replay_floor.load(Ordering::Acquire), floor);
         assert_eq!(db.checkpoint_with_budget(required).unwrap().get(), 1);
+        assert!(path.join("resident.reserve").is_file());
         // Force the pending leader off its original frames before folding.
         assert!(db.trim_cache().unwrap() > 0);
         let follower = scope.spawn(|| {

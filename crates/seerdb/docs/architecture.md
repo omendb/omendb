@@ -98,10 +98,18 @@ plus the new WAL and undo files, including headers. Both return
 the per-attempt limit. A refusal leaves the selected map and replay floor
 unchanged. Recovery can still seal an interrupted installation.
 
-The publisher reserves file growth before copying payloads. An interrupted
-attempt can leave unused image slots or temporary files. The encoded byte
-limit is not a filesystem quota: it excludes block rounding, metadata and
-copy-on-write costs. There is no standing reserve for a future checkpoint.
+Before admitting a write group, the writer reserves the full image arena
+and a maximum-size manifest in `resident.reserve`. A checkpoint can move
+that file to `resident.build` only while the writer is idle and its replay
+floor reaches the current WAL end. The next group must replace the reserve
+before installation, even if publication is still underway. A checkpoint
+that crosses or misses a write needs its own space. Neither temporary name
+is restart authority.
+
+This protects one ordinary checkpoint attempt, not a second attempt or a
+new epoch's WAL and undo. The encoded byte limit is not a filesystem quota:
+it excludes block rounding, metadata and copy-on-write costs. A reservation
+does not guarantee that I/O will succeed or that space survives a crash.
 
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving

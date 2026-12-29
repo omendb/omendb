@@ -83,6 +83,19 @@ impl ResidentDatabase {
         successor.retired = Arc::downgrade(core);
         let mut fence = Handoff(Some(&core.admission));
         select(wal)?;
+        // The arena and spare manifest belong to the store, not the
+        // retired view. No worker can dispatch during this transfer.
+        successor
+            .core
+            .writer
+            .lock()
+            .map_err(|_| ResidentError::Fenced)?
+            .checkpoint_reserve = core
+            .writer
+            .lock()
+            .map_err(|_| ResidentError::Fenced)?
+            .checkpoint_reserve
+            .take();
         fence.0 = None;
         drop(fence);
         *self = successor;
@@ -121,7 +134,11 @@ fn build(
     state.pack()?;
     let history = undo_store::prefix_bytes(&retained)?;
     let successor = WAL_HEADER_BYTES as u64 + SEED_BYTES + history;
-    let file = prepare(wal, &state, &arena, successor, budget)?;
+    check_budget(&state, successor, budget)?;
+    let file = fresh(dir, BUILD, manifest_bytes(&state))?;
+    #[cfg(test)]
+    tests::checkpoint::stage("created");
+    arena.reserve_all()?;
     let undo = undo.successor(next)?;
     let wal = wal.successor(next)?;
     undo.reserve_resident(retained.len(), history)?;

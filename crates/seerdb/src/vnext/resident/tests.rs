@@ -758,6 +758,12 @@ fn crash_child() {
         after_release(|| ResidentDatabase::recycle(path)).unwrap();
         panic!("recycle did not exit at {point}");
     }
+    if point.starts_with("protected-") {
+        let db = reopen(path).unwrap();
+        update(&db);
+        db.checkpoint().unwrap();
+        panic!("protected checkpoint did not exit at {point}");
+    }
     if point.starts_with("checkpoint-") {
         reopen(path).unwrap().checkpoint().unwrap();
         panic!("checkpoint did not exit at {point}");

@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 
 const NAME: &str = "resident.base";
 const BUILD: &str = "resident.build";
+const RESERVE: &str = "resident.reserve";
 const LIMIT: usize = 128 + OBJECTS * 32 + FRAMES * 16;
 
 fn coverage(
@@ -39,17 +40,18 @@ pub(in crate::vnext::resident) fn initialize(
     let bytes = wal.resident_prefix()?;
     let mut arena = Arena::create(wal)?;
     let state = Replay::default();
-    let build = prepare(wal, &state, &arena, 0, u64::MAX)?;
+    let build = fresh(wal.resident_directory(), BUILD, manifest_bytes(&state))?;
     stage_map(wal, &state, &bytes, bytes.len(), &mut arena, build)?;
     publish(wal.resident_directory())?;
     Ok((state, bytes.len()))
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
-    wal: &SegmentedFileLogDevice,
-    undo: &UndoStore,
+    core: &Core,
     budget: u64,
 ) -> Result<(CommitSeq, usize), ResidentError> {
+    let wal = core.wal.segment();
+    let undo = &core.undo;
     let bytes = wal.resident_prefix()?;
     #[cfg(test)]
     tests::checkpoint::stage("captured");
@@ -61,7 +63,10 @@ pub(in crate::vnext::resident) fn checkpoint(
     let resume = state.advance(&bytes, resume, undo, false)?;
     validate_map(&state)?;
     wal.sync_through(lsn(wal, &bytes)?)?;
-    let build = prepare(wal, &state, &arena, 0, budget)?;
+    check_budget(&state, 0, budget)?;
+    let build = core.checkpoint_file(&arena, resume, manifest_bytes(&state))?;
+    #[cfg(test)]
+    tests::checkpoint::stage("created");
     stage_map(wal, &state, &bytes, resume, &mut arena, build)?;
     publish(wal.resident_directory())?;
     Ok((state.cut, resume))
@@ -75,6 +80,10 @@ fn validate_map(state: &Replay) -> Result<(), ResidentError> {
 }
 
 fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::checkpoint::DENY_EXTENTS.get() {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
     if !crate::space::reserve_file(file, bytes)? {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -88,13 +97,7 @@ fn manifest_bytes(state: &Replay) -> u64 {
 
 // The selected map stays pinned and the candidate is immutable through
 // publication. Charge even reused slots, but not unchanged placements.
-fn prepare(
-    wal: &SegmentedFileLogDevice,
-    state: &Replay,
-    arena: &Arena,
-    successor: u64,
-    budget: u64,
-) -> Result<File, ResidentError> {
+fn check_budget(state: &Replay, successor: u64, budget: u64) -> Result<(), ResidentError> {
     let copies = state
         .pages
         .values()
@@ -104,18 +107,72 @@ fn prepare(
     if required > budget {
         return Err(ResidentError::CopyPressure { required });
     }
-    // The store lease and checkpoint mutex exclude competing publishers.
-    let scratch = wal.resident_directory().join(BUILD);
+    Ok(())
+}
+
+// Scratch names are never restart authority. Do not reuse a file left
+// by a previous open: its extent reservation may not have survived.
+fn fresh(dir: &Path, name: &str, bytes: u64) -> Result<File, ResidentError> {
+    let scratch = dir.join(name);
     match fs::remove_file(&scratch) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let file = File::create_new(&scratch)?;
-    #[cfg(test)]
-    tests::checkpoint::stage("created");
-    reserve_extent(&file, manifest_bytes(state))?;
-    arena.reserve(copies)?;
+    let file = File::create_new(scratch)?;
+    reserve_extent(&file, bytes)?;
     Ok(file)
+}
+
+impl Writer {
+    // Acquired before follower enrollment. The same grant covers both
+    // members including a cancelled leader.
+    pub(in crate::vnext::resident) fn reserve_checkpoint(
+        &mut self,
+        wal: &SegmentedFileLogDevice,
+    ) -> Result<(), ResidentError> {
+        if self.checkpoint_reserve.is_none() {
+            Arena::open(wal)?.reserve_all()?;
+            self.checkpoint_reserve = Some(fresh(wal.resident_directory(), RESERVE, LIMIT as u64)?);
+        }
+        Ok(())
+    }
+}
+
+impl Core {
+    fn checkpoint_file(
+        &self,
+        arena: &Arena,
+        resume: usize,
+        bytes: u64,
+    ) -> Result<File, ResidentError> {
+        let wal = self.wal.segment();
+        let dir = wal.resident_directory();
+        // Never wait on a writer during installation or sync. Only take
+        // the reserve if this checkpoint covers the entire admitted prefix.
+        // Holding the writer grant across the name transfer ensures a new
+        // installer cannot race it and must rearm before editing pages.
+        match self.writer.try_lock() {
+            Ok(mut writer) => {
+                if writer.checkpoint_reserve.is_none() {
+                    // Reopened, with no installation since the last cut.
+                    arena.reserve_all()?;
+                } else if wal.resident_end()? == resume as u64 {
+                    fs::rename(dir.join(RESERVE), dir.join(BUILD))?;
+                    return Ok(writer.checkpoint_reserve.take().expect("reserved manifest"));
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(ResidentError::Fenced),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // A first installer may still be extending the arena. Do
+                // not issue a competing physical reservation at the tail.
+                if !arena.full_extent()? {
+                    return Err(ResidentError::Busy);
+                }
+            }
+        }
+        // A crossing or newer installation still owns the standing grant.
+        fresh(dir, BUILD, bytes)
+    }
 }
 
 fn stage_map(

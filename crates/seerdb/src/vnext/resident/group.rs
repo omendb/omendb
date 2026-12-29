@@ -179,6 +179,7 @@ impl Core {
         group.resolved = true;
         group.check_capacity(&writer, &prepared)?;
         writer.reservation.ensure(self.wal.as_ref(), &self.undo)?;
+        writer.reserve_checkpoint(self.wal.segment())?;
         if cancelled() {
             return Err(ResidentError::Cancelled);
         }

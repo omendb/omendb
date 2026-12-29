@@ -93,26 +93,18 @@ impl Arena {
         })
     }
 
-    /// Placement consumes the lowest unpinned slots in order. Reserve
-    /// through the last one. Only the map makes a slot readable.
-    pub(super) fn reserve(&self, copies: usize) -> Result<(), ResidentError> {
-        if copies != 0 {
-            let last = self
-                .pinned
-                .iter()
-                .enumerate()
-                .filter(|(_, pinned)| !**pinned)
-                .nth(copies - 1)
-                .ok_or(Invalid("checkpoint image grant exhausted"))?
-                .0;
-            let end = HEADER + (last + 1) as u64 * SIZE;
-            if end > self.file.metadata()?.len() {
-                reserve_extent(&self.file, end)?;
-                // Record growth even if the first copy is interrupted. On
-                // macOS reservations append at physical EOF; retries must
-                // not keep reserving the same unfilled tail.
-                self.file.set_len(end)?;
-            }
+    pub(super) fn full_extent(&self) -> io::Result<bool> {
+        Ok(self.file.metadata()?.len() == LIMIT)
+    }
+
+    /// Protect a full replacement even with every selected slot pinned.
+    /// Length describes capacity, never which slots contain valid images.
+    pub(super) fn reserve_all(&self) -> Result<(), ResidentError> {
+        if !self.full_extent()? {
+            reserve_extent(&self.file, LIMIT)?;
+            // Record growth before copying. Repeated macOS reservations
+            // would otherwise append at physical EOF after interruptions.
+            self.file.set_len(LIMIT)?;
         }
         Ok(())
     }
