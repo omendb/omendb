@@ -7,6 +7,7 @@ use crate::vnext::{segment_log::segment_path, store::WAL_DIRECTORY_NAME};
 
 pub(in crate::vnext::resident) fn recycle(
     store: &StoreDirectory,
+    budget: u64,
 ) -> Result<CommitSeq, ResidentError> {
     let (wal, undo) = open_epoch(store)?;
     let current = wal.resident_epoch() as u32;
@@ -28,10 +29,18 @@ pub(in crate::vnext::resident) fn recycle(
     let next = current.checked_add(1).ok_or(ResidentError::Limit)?;
     discard(store, next)?;
     let retained = state.detach_history(&undo)?;
+    let history = undo_store::prefix_bytes(&retained)?;
+    let successor = WAL_HEADER_BYTES as u64 + SEED_BYTES + history;
+    let build = prepare(&wal, &state, &arena, successor, budget)?;
     drop(undo);
     drop(wal);
 
     let undo = UndoStore::create_epoch(store, CONFIG.sync_class, next)?;
+    let wal = SegmentedFileLogDevice::create_at(store, CONFIG, next)?;
+    undo.reserve_resident(retained.len(), history)?;
+    wal.reserve(Some(SEED_BYTES))?;
+    #[cfg(test)]
+    tests::checkpoint::stage("reserved");
     for record in retained {
         undo.append(&record)?;
     }
@@ -40,7 +49,6 @@ pub(in crate::vnext::resident) fn recycle(
     }
     #[cfg(test)]
     tests::checkpoint::stage("history");
-    let wal = SegmentedFileLogDevice::create_at(store, CONFIG, next)?;
     state.start_owner = state.last_owner;
     state.start_undo = state.undo;
     let seed = base(&undo, state.start_owner, state.start_undo)?.to_bytes()?;
@@ -49,7 +57,7 @@ pub(in crate::vnext::resident) fn recycle(
     #[cfg(test)]
     tests::checkpoint::stage("segment");
     validate_map(&state)?;
-    publish(&wal, &state, &bytes, bytes.len(), &mut arena)?;
+    publish(&wal, &state, &bytes, bytes.len(), &mut arena, build)?;
     discard(store, current)?;
     #[cfg(test)]
     tests::checkpoint::stage("retired");

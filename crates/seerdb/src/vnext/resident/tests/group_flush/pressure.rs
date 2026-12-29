@@ -184,6 +184,14 @@ fn replay_debt_survives_reopen_and_failed_checkpoint() {
     drop(db);
     let db = after_release(|| ResidentDatabase::open_with_limits(dir.path(), limits)).unwrap();
     let writes = [put(ROWS, b"r", b"new"), put(INDEX, b"new", b"r")];
+    assert!(matches!(
+        db.checkpoint_with_budget(0),
+        Err(ResidentError::CopyPressure { .. })
+    ));
+    assert!(matches!(
+        db.commit(&writes),
+        Err(ResidentError::WalPressure)
+    ));
     let scratch = dir.path().join("resident.build");
     fs::create_dir(&scratch).unwrap();
     assert!(matches!(db.checkpoint(), Err(ResidentError::Io(_))));

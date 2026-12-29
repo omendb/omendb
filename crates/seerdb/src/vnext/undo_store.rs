@@ -49,6 +49,15 @@ pub(super) struct UndoLimits {
     pub payload: usize,
 }
 
+/// Exact bytes of a compact resident history, including the file header.
+pub(super) fn prefix_bytes(records: &[MvccRecord]) -> Result<u64, UndoStoreError> {
+    let mut bytes = UNDO_HEADER_BYTES as u64;
+    for record in records {
+        bytes += (FRAME_HEADER_SIZE + record.to_bytes()?.len() + FRAME_CHECKSUM_SIZE) as u64;
+    }
+    Ok(bytes)
+}
+
 impl UndoLimits {
     pub const fn bytes(self) -> u64 {
         (UNDO_HEADER_BYTES
@@ -219,20 +228,19 @@ impl UndoStore {
         })
     }
 
-    pub(super) fn reserve_resident(&self, limits: UndoLimits) -> io::Result<()> {
+    pub(super) fn reserve_resident(&self, records: usize, bytes: u64) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("undo state poisoned"))?;
-        let additional = limits
-            .records
+        let additional = records
             .checked_sub(state.index.len())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
         state
             .index
             .try_reserve_exact(additional)
             .map_err(io::Error::other)?;
-        if !crate::space::reserve_file(&state.file, limits.bytes())? {
+        if !crate::space::reserve_file(&state.file, bytes)? {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(())

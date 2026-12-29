@@ -19,10 +19,9 @@ pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
 pub(super) const fn install_bytes(pages: usize) -> u64 {
     INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
 }
+const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 4;
 pub(super) const WAL_BYTES: u64 = crate::vnext::segment_log::WAL_HEADER_BYTES as u64
-    + INSTALL_HEADER
-    + 8
-    + 4
+    + SEED_BYTES
     + MAX_INSTALLS * (install_bytes(FRAMES) + OUTCOME);
 
 fn header(store: StoreIncarnation) -> Vec<u8> {

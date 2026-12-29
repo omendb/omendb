@@ -39,13 +39,15 @@ pub(in crate::vnext::resident) fn initialize(
     let bytes = wal.resident_prefix()?;
     let mut arena = Arena::create(wal)?;
     let state = Replay::default();
-    publish(wal, &state, &bytes, bytes.len(), &mut arena)?;
+    let build = prepare(wal, &state, &arena, 0, u64::MAX)?;
+    publish(wal, &state, &bytes, bytes.len(), &mut arena, build)?;
     Ok((state, bytes.len()))
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
     wal: &SegmentedFileLogDevice,
     undo: &UndoStore,
+    budget: u64,
 ) -> Result<(CommitSeq, usize), ResidentError> {
     let bytes = wal.resident_prefix()?;
     #[cfg(test)]
@@ -58,7 +60,8 @@ pub(in crate::vnext::resident) fn checkpoint(
     let resume = state.advance(&bytes, resume, undo, false)?;
     validate_map(&state)?;
     wal.sync_through(lsn(wal, &bytes)?)?;
-    publish(wal, &state, &bytes, resume, &mut arena)?;
+    let build = prepare(wal, &state, &arena, 0, budget)?;
+    publish(wal, &state, &bytes, resume, &mut arena, build)?;
     Ok((state.cut, resume))
 }
 
@@ -69,12 +72,57 @@ fn validate_map(state: &Replay) -> Result<(), ResidentError> {
     Ok(())
 }
 
+fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
+    if !crate::space::reserve_file(file, bytes)? {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+fn manifest_bytes(state: &Replay) -> u64 {
+    // Store header, ten u64 fields, directory, dense placements, CRC.
+    (FORMAT.len() + 16 + 10 * 8 + state.objects.len() * 32 + state.pages.len() * 16 + 4) as u64
+}
+
+// The selected map stays pinned and the candidate is immutable through
+// publication. Charge even reused slots, but not unchanged placements.
+fn prepare(
+    wal: &SegmentedFileLogDevice,
+    state: &Replay,
+    arena: &Arena,
+    successor: u64,
+    budget: u64,
+) -> Result<File, ResidentError> {
+    let copies = state
+        .pages
+        .values()
+        .filter(|page| page.location.is_none())
+        .count();
+    let required = manifest_bytes(state) + copies as u64 * images::SIZE + successor;
+    if required > budget {
+        return Err(ResidentError::CopyPressure { required });
+    }
+    // The store lease and checkpoint mutex exclude competing publishers.
+    let scratch = wal.resident_directory().join(BUILD);
+    match fs::remove_file(&scratch) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let file = File::create_new(&scratch)?;
+    #[cfg(test)]
+    tests::checkpoint::stage("created");
+    reserve_extent(&file, manifest_bytes(state))?;
+    arena.reserve(copies)?;
+    Ok(file)
+}
+
 fn publish(
     wal: &SegmentedFileLogDevice,
     state: &Replay,
     bytes: &[u8],
     resume: usize,
     arena: &mut Arena,
+    mut file: File,
 ) -> Result<(), ResidentError> {
     let dependencies = coverage(wal, resume, state.undo)?;
     let mut out = header(wal.store());
@@ -111,23 +159,14 @@ fn publish(
     }
     arena.sync()?;
     out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
-    // The store lease and checkpoint mutex exclude competing publishers.
-    // Reclaim the single scratch name left by any interrupted build.
+    debug_assert_eq!(manifest_bytes(state), out.len() as u64);
     let dir = wal.resident_directory();
-    let scratch = dir.join(BUILD);
-    match fs::remove_file(&scratch) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    let mut file = File::create_new(&scratch)?;
-    #[cfg(test)]
-    tests::checkpoint::stage("created");
     file.write_all(&out)?;
     file.sync_all()?;
     drop(file);
     #[cfg(test)]
     tests::checkpoint::stage("synced");
-    fs::rename(scratch, dir.join(NAME))?;
+    fs::rename(dir.join(BUILD), dir.join(NAME))?;
     #[cfg(test)]
     tests::checkpoint::stage("renamed");
     durable_fs::fsync_dir(dir)?;

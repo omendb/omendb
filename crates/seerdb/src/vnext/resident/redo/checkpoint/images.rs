@@ -8,7 +8,7 @@ use std::io::{Seek, SeekFrom};
 
 const NAME: &str = "resident.images";
 const HEADER: u64 = IMAGE_FILE_HEADER_SIZE as u64;
-const SIZE: u64 =
+pub(super) const SIZE: u64 =
     page_image::page_image_bytes(PAGE_BYTES as u32).expect("fixed resident image fits u64");
 // Even replacing every selected image must not touch an old dependency.
 const SLOTS: usize = 2 * FRAMES;
@@ -91,6 +91,30 @@ impl Arena {
             bytes: payload.to_vec(),
             location: Some(location),
         })
+    }
+
+    /// Placement consumes the lowest unpinned slots in order. Reserve
+    /// through the last one. Only the map makes a slot readable.
+    pub(super) fn reserve(&self, copies: usize) -> Result<(), ResidentError> {
+        if copies != 0 {
+            let last = self
+                .pinned
+                .iter()
+                .enumerate()
+                .filter(|(_, pinned)| !**pinned)
+                .nth(copies - 1)
+                .ok_or(Invalid("checkpoint image grant exhausted"))?
+                .0;
+            let end = HEADER + (last + 1) as u64 * SIZE;
+            if end > self.file.metadata()?.len() {
+                reserve_extent(&self.file, end)?;
+                // Record growth even if the first copy is interrupted. On
+                // macOS reservations append at physical EOF; retries must
+                // not keep reserving the same unfilled tail.
+                self.file.set_len(end)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn place(

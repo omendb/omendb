@@ -68,6 +68,18 @@ handoff without further installations finishes cleanup without rotating
 again. This needs temporary space for both generations and does not free
 logical pages or compact tree structure.
 
+`checkpoint_with_budget` charges the full map and each replacement image,
+including writes to reused slots. `recycle_with_budget` charges all images
+plus the new WAL and undo files, including headers. Both return
+`CopyPressure { required }` before copying if the encoded size exceeds
+the per-attempt limit. A refusal leaves the selected map and replay floor
+unchanged. Recovery can still seal an interrupted installation.
+
+The publisher reserves file growth before copying payloads. An interrupted
+attempt can leave unused image slots or temporary files. The encoded byte
+limit is not a filesystem quota: it excludes block rounding, metadata and
+copy-on-write costs. There is no standing reserve for a future checkpoint.
+
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving
 its original ordinal. It takes no snapshot or installation ID. One worker

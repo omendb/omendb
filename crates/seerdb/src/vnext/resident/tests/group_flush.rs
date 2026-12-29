@@ -200,9 +200,14 @@ pub(super) fn run(path: &Path, point: &str) {
             )
         });
         assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
-        // The first installation is on disk but has no decision. Pin it,
-        // including when the next operation is a process exit or abort.
-        assert_eq!(db.checkpoint().unwrap().get(), 1);
+        // The first installation is on disk but has no decision. Refusal
+        // releases no debt; a successful retry must still pin the installer.
+        let floor = db.core.replay_floor.load(Ordering::Acquire);
+        let Err(ResidentError::CopyPressure { required }) = db.checkpoint_with_budget(0) else {
+            panic!("expected copy pressure");
+        };
+        assert_eq!(db.core.replay_floor.load(Ordering::Acquire), floor);
+        assert_eq!(db.checkpoint_with_budget(required).unwrap().get(), 1);
         // Force the pending leader off its original frames before folding.
         assert!(db.trim_cache().unwrap() > 0);
         let follower = scope.spawn(|| {

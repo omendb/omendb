@@ -78,6 +78,8 @@ pub enum ResidentError {
     CleanupPressure,
     #[error("resident pinned WAL budget exhausted")]
     WalPressure,
+    #[error("resident checkpoint needs {required} copy bytes")]
+    CopyPressure { required: u64 },
     #[error("resident preparation or installation is busy")]
     Busy,
     #[error("resident store requires reopen")]
@@ -154,7 +156,7 @@ impl Reservation {
             *self = Self::Undo;
         }
         if matches!(self, Self::Undo) {
-            undo.reserve_resident(UNDO)?;
+            undo.reserve_resident(UNDO.records, UNDO.bytes())?;
             *self = Self::Ready;
         }
         Ok(())
@@ -275,6 +277,13 @@ impl ResidentDatabase {
     /// prefix. This can include decisions still awaiting live publication.
     /// This retains the epoch's WAL and undo files. See also [Self::recycle].
     pub fn checkpoint(&self) -> Result<CommitSeq, ResidentError> {
+        self.checkpoint_with_budget(u64::MAX)
+    }
+
+    /// Limit the encoded bytes of the new manifest and replacement images.
+    /// CopyPressure leaves the replay floor unchanged. The required byte
+    /// count describes this cut; concurrent writes can change it on retry.
+    pub fn checkpoint_with_budget(&self, bytes: u64) -> Result<CommitSeq, ResidentError> {
         let _guard = self.checkpoint.try_lock().map_err(|err| match err {
             std::sync::TryLockError::WouldBlock => ResidentError::Busy,
             std::sync::TryLockError::Poisoned(_) => ResidentError::Fenced,
@@ -283,7 +292,7 @@ impl ResidentDatabase {
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        let (cut, floor) = redo::checkpoint(self.core.wal.segment(), &self.core.undo)?;
+        let (cut, floor) = redo::checkpoint(self.core.wal.segment(), &self.core.undo, bytes)?;
         // Only a confirmed manifest publication releases replay debt.
         self.core
             .replay_floor
@@ -307,8 +316,14 @@ impl ResidentDatabase {
     /// exclusive offline access. An error can follow successful publication:
     /// reopen by path to discover the selected epoch before retrying.
     pub fn recycle(path: &Path) -> Result<CommitSeq, ResidentError> {
+        Self::recycle_with_budget(path, u64::MAX)
+    }
+
+    /// Limit encoded copy bytes including the successor WAL and undo files.
+    /// Recovery may seal a terminal installation even with a zero budget.
+    pub fn recycle_with_budget(path: &Path, bytes: u64) -> Result<CommitSeq, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        redo::recycle(&store)
+        redo::recycle(&store, bytes)
     }
 
     fn assemble(

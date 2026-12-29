@@ -92,8 +92,37 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     }
     drop(db);
     crash(path, "partial-outcome");
-    assert_eq!(recycle(path).get(), 5);
+    // Recovery must seal the incomplete outcome even when there is no
+    // maintenance credit. Neither a new segment nor a candidate map exists.
+    let selected = fs::read(path.join("resident.base")).unwrap();
+    let images = fs::read(path.join("resident.images")).unwrap();
+    let rotate = |bytes| after_release(|| ResidentDatabase::recycle_with_budget(path, bytes));
+    let len = |file: &Path| fs::metadata(file).unwrap().len();
+    let wal = path.join("wal");
+    let truncated = len(&segment_path(&wal, 0));
+    let Err(ResidentError::CopyPressure { required }) = rotate(0) else {
+        panic!("expected copy pressure");
+    };
+    assert!(len(&segment_path(&wal, 0)) > truncated);
+    assert!(
+        matches!(rotate(required - 1), Err(ResidentError::CopyPressure { required: n }) if n == required)
+    );
+    assert_files(path, 0);
+    assert!(!path.join("resident.build").exists());
+    assert_eq!(fs::read(path.join("resident.base")).unwrap(), selected);
+    assert_eq!(fs::read(path.join("resident.images")).unwrap(), images);
+    crash(path, "replay");
+    assert_eq!(rotate(required).unwrap().get(), 5);
     assert_files(path, 1);
+    assert_eq!(
+        required,
+        len(&segment_path(&wal, 1))
+            + len(&undo_store::epoch_path(path, 1))
+            + len(&path.join("resident.base"))
+            + len(&path.join("resident.images"))
+            - images.len() as u64
+    );
+    assert_eq!(rotate(0).unwrap().get(), 5);
     let db = reopen(path).unwrap();
     assert_eq!(db.core.writer.lock().unwrap().last_owner, 6);
     assert_eq!(db.core.undo.durable_version().unwrap().get(), 2);
@@ -131,6 +160,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
 #[test]
 fn interrupted_recycling_selects_only_the_published_epoch() {
     for point in [
+        "reserved",
         "history",
         "segment",
         "image",

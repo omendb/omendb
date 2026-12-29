@@ -132,6 +132,57 @@ fn missing_checkpoint_history_is_not_replaced_by_a_newer_tree() {
 }
 
 #[test]
+fn copy_budget_counts_the_map_and_only_changed_images_even_on_slot_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    db.checkpoint().unwrap();
+    let old = db.snapshot();
+    let map = path.join("resident.base");
+    let arena = path.join("resident.images");
+    let clean = fs::metadata(&map).unwrap().len();
+    let dirty = clean + crate::vnext::page_image::page_image_bytes(PAGE_BYTES as u32).unwrap();
+    for n in 2..=4u8 {
+        db.commit(&[put(ROWS, b"r", &[n])]).unwrap();
+        let selected = fs::read(&map).unwrap();
+        let images = fs::read(&arena).unwrap();
+        let floor = db.core.replay_floor.load(Ordering::Acquire);
+        assert!(matches!(db.checkpoint_with_budget(dirty - 1),
+            Err(ResidentError::CopyPressure { required }) if required == dirty));
+        assert_eq!(db.core.replay_floor.load(Ordering::Acquire), floor);
+        assert_eq!(fs::read(&map).unwrap(), selected);
+        assert_eq!(fs::read(&arena).unwrap(), images);
+        assert!(!path.join("resident.build").exists());
+        assert_eq!(
+            db.checkpoint_with_budget(dirty).unwrap().get(),
+            u64::from(n)
+        );
+        assert_eq!(
+            db.checkpoint_with_budget(clean).unwrap().get(),
+            u64::from(n)
+        );
+    }
+    assert_eq!(
+        old.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"old".to_vec())
+    );
+    drop(db);
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(vec![4])
+    );
+    assert_eq!(db.commit(&[put(ROWS, b"r", b"next")]).unwrap().csn.get(), 5);
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"next".to_vec())
+    );
+}
+
+#[test]
 fn incremental_images_keep_clean_pages_and_reuse_only_unselected_slots() {
     use crate::vnext::page_image::{IMAGE_FILE_HEADER_SIZE, page_image_bytes};
     let size = page_image_bytes(PAGE_BYTES as u32).unwrap() as usize;
