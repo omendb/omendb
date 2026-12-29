@@ -2,7 +2,7 @@
 //!
 //! Structural edits survive their installer. The first committed write
 //! publishes each object's logical existence. Live spill is disposable.
-//! There is no log recycling, object deletion or user-visible prepare.
+//! WAL and undo recycling requires exclusive offline ownership.
 
 mod group;
 mod redo;
@@ -25,10 +25,12 @@ const OBJECTS: usize = 32;
 const MAX_WRITES: usize = 32;
 const PREPARATION_SLOTS: usize = 2;
 const MAX_INSTALLS: u64 = 128;
+// A new epoch needs at most one preserved predecessor per physical head.
+const BASE_UNDO: usize = FRAMES * (PAGE_BYTES / mvcc::RECORD_HEADER_SIZE);
 // At most one before-image per input effect. Even a failed installation
 // owns its slot until recovery trims any unreferenced tail.
 const UNDO: undo_store::UndoLimits = undo_store::UndoLimits {
-    records: MAX_INSTALLS as usize * MAX_WRITES,
+    records: BASE_UNDO + MAX_INSTALLS as usize * MAX_WRITES,
     payload: PAGE_BYTES / 4,
 };
 const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
@@ -114,7 +116,7 @@ pub struct ResidentWrite<'a> {
 // Directory words are zero for a failed creation, tagged for an installer,
 // and otherwise the first committed creation CSN.
 const PENDING: u64 = 1 << 63;
-const _: () = assert!(MAX_INSTALLS < PENDING);
+const _: () = assert!((u32::MAX as u64 + 1) * MAX_INSTALLS < PENDING);
 
 struct Object {
     creator: AtomicU64,
@@ -137,7 +139,7 @@ impl ResidentLog for SegmentedFileLogDevice {
     }
 }
 
-// Reserve the fixed lifetime envelope once per writable handle. A failed
+// Reserve the fixed epoch envelope once per writable handle. A failed
 // second reservation must not repeat the first physical allocation on retry.
 enum Reservation {
     Wal,
@@ -189,6 +191,7 @@ struct Writer {
     // these marks before certifying the next member, not at publication.
     last_write: [CommitSeq; OBJECTS],
     reservation: Reservation,
+    epoch_limit: u64,
     last_owner: u64,
     // A group's first member is already folded into the pages, but an
     // in-flight reader may still hold a copy of its original owner tag.
@@ -210,7 +213,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 }
 
 /// Experimental resident store. Fixed limits keep every decision, including
-/// an all-pages split cascade, inside segment zero. Process-loss scope only.
+/// an all-pages split cascade, inside one segment. Process-loss scope only.
 pub struct ResidentDatabase {
     worker: group::Worker,
     checkpoint: Mutex<()>,
@@ -231,6 +234,7 @@ struct Core {
     writer: Mutex<Writer>,
     // Every possible cut, including the empty prefix, has a distinct
     // slot for this open. Readers at the same cut share one lease.
+    open_cut: CommitSeq,
     leases: Mutex<[Weak<CommitSeq>; MAX_INSTALLS as usize + 1]>,
     copies: RwLock<()>,
     undo: UndoStore,
@@ -250,7 +254,7 @@ impl ResidentDatabase {
         let store = StoreDirectory::create(path)?;
         let undo = UndoStore::create(&store, CONFIG.sync_class)?;
         let wal = Arc::new(SegmentedFileLogDevice::create(&store, CONFIG)?);
-        let base = redo::base(store.incarnation()).to_bytes()?;
+        let base = redo::base(&undo, 0, 0)?.to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
         let initial = redo::initialize(&wal)?;
         Self::assemble(undo, wal, initial, limits)
@@ -269,7 +273,7 @@ impl ResidentDatabase {
 
     /// Publish a physical restart base and return its complete decision
     /// prefix. This can include decisions still awaiting live publication.
-    /// The bounded resident format retains the full WAL and undo files.
+    /// This retains the epoch's WAL and undo files. See also [Self::recycle].
     pub fn checkpoint(&self) -> Result<CommitSeq, ResidentError> {
         let _guard = self.checkpoint.try_lock().map_err(|err| match err {
             std::sync::TryLockError::WouldBlock => ResidentError::Busy,
@@ -293,10 +297,18 @@ impl ResidentDatabase {
 
     pub fn open_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        let wal = Arc::new(SegmentedFileLogDevice::open_resident(&store, CONFIG)?);
-        let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO))?;
+        let (wal, undo) = open_epoch(&store)?;
+        let wal = Arc::new(wal);
         let recovered = redo::Replay::read(&wal, &undo)?;
         Self::assemble(undo, wal, recovered, limits)
+    }
+
+    /// Replace the selected WAL and undo files with a fresh epoch. Requires
+    /// exclusive offline access. An error can follow successful publication:
+    /// reopen by path to discover the selected epoch before retrying.
+    pub fn recycle(path: &Path) -> Result<CommitSeq, ResidentError> {
+        let store = StoreDirectory::open(path, None)?;
+        redo::recycle(&store)
     }
 
     fn assemble(
@@ -332,10 +344,12 @@ impl ResidentDatabase {
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
                 reservation: Reservation::Wal,
+                epoch_limit: replay.start_owner + MAX_INSTALLS,
                 last_owner,
                 folded: None,
                 changed: Vec::with_capacity(limits.cleanup_pages.min(FRAMES)),
             }),
+            open_cut: cut,
             leases: Mutex::new(std::array::from_fn(|_| Weak::new())),
             copies: RwLock::new(()),
             undo,
@@ -352,6 +366,15 @@ impl ResidentDatabase {
             core,
         })
     }
+}
+
+fn open_epoch(
+    store: &StoreDirectory,
+) -> Result<(SegmentedFileLogDevice, UndoStore), ResidentError> {
+    let epoch = redo::epoch(store)?;
+    let wal = SegmentedFileLogDevice::open_resident(store, CONFIG, epoch)?;
+    let undo = UndoStore::open_epoch(store, CONFIG.sync_class, Some(UNDO), epoch)?;
+    Ok((wal, undo))
 }
 
 impl Core {
@@ -422,7 +445,7 @@ impl ResidentDatabase {
     /// A disjoint batch can join one in-progress installation for a shared
     /// WAL sync. Each caller still owns a distinct commit result. Contention
     /// outside the join window returns Busy. At most 128 installations
-    /// (including durable losers) fit this format.
+    /// (including durable losers) fit one epoch.
     pub fn commit(&self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
         let cancel = AtomicBool::new(false);
         let prepared = self.prepare(writes, &cancel)?;
@@ -503,7 +526,7 @@ impl ResidentDatabase {
         // already sees a newer cut and bypasses this reader's version.
         let mut leases = self.core.leases.lock().unwrap_or_else(|e| e.into_inner());
         let cut = self.core.frontier.snapshot();
-        let slot = &mut leases[cut.get() as usize];
+        let slot = &mut leases[(cut.get() - self.core.open_cut.get()) as usize];
         let lease = slot.upgrade().unwrap_or_else(|| {
             let lease = Arc::new(cut);
             *slot = Arc::downgrade(&lease);

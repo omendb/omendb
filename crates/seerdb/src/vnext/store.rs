@@ -141,10 +141,6 @@ impl ComponentLease {
         self.owner.directory.join(WAL_DIRECTORY_NAME)
     }
 
-    pub(super) fn undo_path(&self) -> PathBuf {
-        self.owner.directory.join(UNDO_FILE_NAME)
-    }
-
     pub(super) fn image_path(&self) -> PathBuf {
         self.owner.directory.join(IMAGE_FILE_NAME)
     }
@@ -314,16 +310,26 @@ impl StoreDirectory {
 /// Encode the common 32-byte incarnation-bound container header.
 ///
 /// The layout is shared by `store.identity` and the undo container:
-/// magic, version, flags, size, 16-byte incarnation, reserved u32, CRC32C.
+/// magic, version, flags, size, 16-byte incarnation, epoch u32, CRC32C.
+/// Only recycled undo files use a nonzero epoch.
 pub(super) fn encode_bound_header(
     magic: [u8; 4],
     incarnation: StoreIncarnation,
+) -> [u8; BOUND_HEADER_BYTES] {
+    encode_epoch_header(magic, incarnation, 0)
+}
+
+pub(super) fn encode_epoch_header(
+    magic: [u8; 4],
+    incarnation: StoreIncarnation,
+    epoch: u32,
 ) -> [u8; BOUND_HEADER_BYTES] {
     let mut bytes = [0u8; BOUND_HEADER_BYTES];
     bytes[..4].copy_from_slice(&magic);
     bytes[4] = BOUND_HEADER_VERSION;
     bytes[6..8].copy_from_slice(&(BOUND_HEADER_BYTES as u16).to_le_bytes());
     bytes[8..24].copy_from_slice(incarnation.as_bytes());
+    bytes[24..28].copy_from_slice(&epoch.to_le_bytes());
     let checksum = crc32c::crc32c(&bytes[..BOUND_HEADER_CHECKSUM_OFFSET]);
     bytes[BOUND_HEADER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
     bytes
@@ -337,6 +343,15 @@ pub(super) fn decode_bound_header(
     bytes: &[u8],
     magic: [u8; 4],
     path: &Path,
+) -> Result<StoreIncarnation, StoreError> {
+    decode_epoch_header(bytes, magic, path, 0)
+}
+
+pub(super) fn decode_epoch_header(
+    bytes: &[u8],
+    magic: [u8; 4],
+    path: &Path,
+    epoch: u32,
 ) -> Result<StoreIncarnation, StoreError> {
     let corruption = |reason| StoreError::Corruption {
         path: path.to_path_buf(),
@@ -357,11 +372,8 @@ pub(super) fn decode_bound_header(
     if u16::from_le_bytes([bytes[6], bytes[7]]) != BOUND_HEADER_BYTES as u16 {
         return Err(corruption("invalid container header size field"));
     }
-    if bytes[24..BOUND_HEADER_CHECKSUM_OFFSET]
-        .iter()
-        .any(|byte| *byte != 0)
-    {
-        return Err(corruption("nonzero container header reserved field"));
+    if bytes[24..BOUND_HEADER_CHECKSUM_OFFSET] != epoch.to_le_bytes() {
+        return Err(corruption("unexpected container epoch"));
     }
     let stored = u32::from_le_bytes(
         bytes[BOUND_HEADER_CHECKSUM_OFFSET..]
@@ -531,10 +543,14 @@ mod tests {
     /// other than contention fails immediately: a bounded wait must not hide a
     /// genuinely retained lock or a corrupt identity behind a retry loop.
     fn wait_for_release(path: &Path) {
+        reopen_after_release(path, None);
+    }
+
+    fn reopen_after_release(path: &Path, expected: Option<StoreIncarnation>) -> StoreDirectory {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match StoreDirectory::open(path, None) {
-                Ok(_) => return,
+            match StoreDirectory::open(path, expected) {
+                Ok(store) => return store,
                 Err(StoreError::Busy) => {}
                 Err(other) => panic!("released store directory is not re-acquirable: {other:?}"),
             }
@@ -611,7 +627,7 @@ mod tests {
             incarnation
         );
         drop(store);
-        let reopened = StoreDirectory::open(directory.path(), Some(incarnation)).expect("reopen");
+        let reopened = reopen_after_release(directory.path(), Some(incarnation));
         assert_eq!(reopened.incarnation(), incarnation);
     }
 

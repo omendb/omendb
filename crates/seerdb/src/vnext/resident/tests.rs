@@ -1,5 +1,6 @@
 pub(super) mod checkpoint;
 mod group_flush;
+mod recycle;
 pub(super) mod spill;
 
 use super::*;
@@ -448,8 +449,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     drop(db);
     let store = reacquire(dir.path());
-    let wal = SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap();
-    let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
+    let (wal, undo) = open_epoch(&store).unwrap();
     let replay = redo::Replay::read(&wal, &undo).unwrap();
     let device = Arc::new(RefuseOnce {
         wal,
@@ -720,6 +720,10 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("recycle-") {
+        after_release(|| ResidentDatabase::recycle(path)).unwrap();
+        panic!("recycle did not exit at {point}");
+    }
     if point.starts_with("checkpoint-") {
         reopen(path).unwrap().checkpoint().unwrap();
         panic!("checkpoint did not exit at {point}");
@@ -753,8 +757,8 @@ fn crash_child() {
         db
     } else {
         let store = reacquire(path);
-        let wal = Arc::new(SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap());
-        let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
+        let (wal, undo) = open_epoch(&store).unwrap();
+        let wal = Arc::new(wal);
         let replay = redo::Replay::read(&wal, &undo).unwrap();
         if point == "replay" {
             exit(42);

@@ -13,9 +13,12 @@ pub(in crate::vnext::resident) fn stage(name: &str) {
         notify.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(10)).unwrap();
     }
-    if std::env::var("SEER_RESIDENT_CRASH_POINT")
-        .is_ok_and(|point| point.strip_prefix("checkpoint-") == Some(name))
-    {
+    if std::env::var("SEER_RESIDENT_CRASH_POINT").is_ok_and(|point| {
+        point
+            .strip_prefix("checkpoint-")
+            .or_else(|| point.strip_prefix("recycle-"))
+            == Some(name)
+    }) {
         exit(42);
     }
 }

@@ -12,7 +12,7 @@
 //! frame, and fails closed on complete corruption. Retained undo links must
 //! point strictly backwards.
 
-use super::store::{ComponentLease, decode_bound_header, encode_bound_header};
+use super::store::{ComponentLease, decode_epoch_header, encode_epoch_header};
 use super::{
     MvccCodecError, MvccRecord, StoreComponent, StoreDirectory, StoreError, StoreIncarnation,
     VersionId,
@@ -80,15 +80,31 @@ pub struct UndoStore {
     _lease: ComponentLease,
 }
 
+pub(super) fn epoch_path(dir: &std::path::Path, epoch: u32) -> std::path::PathBuf {
+    if epoch == 0 {
+        dir.join(super::store::UNDO_FILE_NAME)
+    } else {
+        dir.join(format!("undo-{epoch:08x}.log"))
+    }
+}
+
 impl UndoStore {
     /// Create a new undo container bound to an owned store.
     ///
     /// The mandatory header is written and synchronized before this returns.
     /// An existing undo file is never adopted.
     pub fn create(store: &StoreDirectory, sync_class: SyncClass) -> Result<Self, UndoStoreError> {
+        Self::create_epoch(store, sync_class, 0)
+    }
+
+    pub(super) fn create_epoch(
+        store: &StoreDirectory,
+        sync_class: SyncClass,
+        epoch: u32,
+    ) -> Result<Self, UndoStoreError> {
         let lease = store.claim(StoreComponent::Undo)?;
         let incarnation = lease.incarnation();
-        let path = lease.undo_path();
+        let path = epoch_path(lease.directory(), epoch);
         let mut file = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -98,7 +114,7 @@ impl UndoStore {
                 operation: UndoIoOperation::Open,
                 source,
             })?;
-        let header = encode_bound_header(UNDO_HEADER_MAGIC, incarnation);
+        let header = encode_epoch_header(UNDO_HEADER_MAGIC, incarnation, epoch);
         file.write_all(&header)
             .and_then(|()| sync_file_all(&file, sync_class))
             .and_then(|()| fsync_dir_chain(lease.directory()))
@@ -141,9 +157,18 @@ impl UndoStore {
         sync_class: SyncClass,
         limits: Option<UndoLimits>,
     ) -> Result<Self, UndoStoreError> {
+        Self::open_epoch(store, sync_class, limits, 0)
+    }
+
+    pub(super) fn open_epoch(
+        store: &StoreDirectory,
+        sync_class: SyncClass,
+        limits: Option<UndoLimits>,
+        epoch: u32,
+    ) -> Result<Self, UndoStoreError> {
         let lease = store.claim(StoreComponent::Undo)?;
         let incarnation = lease.incarnation();
-        let path = lease.undo_path();
+        let path = epoch_path(lease.directory(), epoch);
         if !path.is_file() {
             return Err(UndoStoreError::Io {
                 operation: UndoIoOperation::Open,
@@ -165,7 +190,7 @@ impl UndoStore {
             .take(UNDO_HEADER_BYTES as u64)
             .read_to_end(&mut header)
             .map_err(open_error)?;
-        let decoded = decode_bound_header(&header, UNDO_HEADER_MAGIC, &path)?;
+        let decoded = decode_epoch_header(&header, UNDO_HEADER_MAGIC, &path, epoch)?;
         if decoded != incarnation {
             return Err(StoreError::ForeignIncarnation {
                 path,
@@ -648,7 +673,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vnext::store::encode_bound_header;
+    use crate::vnext::store::{decode_bound_header, encode_bound_header};
     use crate::vnext::{CommitSeq, MvccValue, RecordOwner, StoreDirectory, TxnId};
     use std::fs;
     use std::path::{Path, PathBuf};

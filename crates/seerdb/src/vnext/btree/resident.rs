@@ -16,6 +16,35 @@ impl BTreeObject {
         prior_cut: CommitSeq,
     ) -> Result<Option<Vec<u8>>, BTreeError> {
         let bad = |reason| BTreeError::Corruption { page: id, reason };
+        Self::rewrite_resident(id, bytes, |record| {
+            let identity = record
+                .install_identity()
+                .ok_or_else(|| bad("missing install identity"))?;
+            match record.owner() {
+                RecordOwner::Transaction(txn) if txn == owner => {
+                    let terminal = commit.map_or(RecordOwner::Aborted(owner), RecordOwner::Frozen);
+                    Ok(Some(MvccRecord::with_install_identity(
+                        terminal,
+                        record.undo_head(),
+                        identity,
+                        record.value().clone(),
+                    )))
+                }
+                RecordOwner::Frozen(csn) if csn <= prior_cut && identity.txn_id() < owner => {
+                    Ok(None)
+                }
+                RecordOwner::Aborted(txn) if txn < owner => Ok(None),
+                _ => Err(bad("invalid resident owner transfer")),
+            }
+        })
+    }
+
+    pub(crate) fn rewrite_resident(
+        id: PageId,
+        bytes: &[u8],
+        mut rewrite: impl FnMut(&MvccRecord) -> Result<Option<MvccRecord>, BTreeError>,
+    ) -> Result<Option<Vec<u8>>, BTreeError> {
+        let bad = |reason| BTreeError::Corruption { page: id, reason };
         let page = PageRef::parse(bytes).map_err(|e| bad(e.0))?;
         page.validate_full().map_err(|e| bad(e.0))?;
         if !page.is_leaf() {
@@ -29,25 +58,11 @@ impl BTreeObject {
             };
             let record =
                 MvccRecord::from_bytes(value).map_err(|_| bad("invalid resident record"))?;
-            let identity = record
-                .install_identity()
-                .ok_or_else(|| bad("missing install identity"))?;
-            match record.owner() {
-                RecordOwner::Transaction(txn) if txn == owner => {
-                    let terminal = commit.map_or(RecordOwner::Aborted(owner), RecordOwner::Frozen);
-                    *value = MvccRecord::with_install_identity(
-                        terminal,
-                        record.undo_head(),
-                        identity,
-                        record.value().clone(),
-                    )
+            if let Some(rewritten) = rewrite(&record)? {
+                *value = rewritten
                     .to_bytes()
                     .map_err(|_| bad("invalid terminal record"))?;
-                    changed = true;
-                }
-                RecordOwner::Frozen(csn) if csn <= prior_cut && identity.txn_id() < owner => {}
-                RecordOwner::Aborted(txn) if txn < owner => {}
-                _ => return Err(bad("invalid resident owner transfer")),
+                changed = true;
             }
         }
         if !changed {
@@ -68,6 +83,7 @@ impl BTreeObject {
         buffer: &BufferPool,
         created: Option<CommitSeq>,
         cut: CommitSeq,
+        last_owner: u64,
         undo: u64,
     ) -> Result<(), BTreeError> {
         let bound = self.metadata().next_page();
@@ -145,7 +161,9 @@ impl BTreeObject {
                             RecordOwner::Transaction(_) => false,
                         };
                         if !valid
-                            || record.install_identity().is_none()
+                            || record
+                                .install_identity()
+                                .is_none_or(|id| id.txn_id().get() > last_owner)
                             || record.undo_head().is_some_and(|id| id.get() > undo)
                         {
                             return Err(bad("unresolved resident version"));

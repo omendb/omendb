@@ -73,6 +73,7 @@ struct SegmentState {
 pub struct SegmentedFileLogDevice {
     store: StoreIncarnation,
     config: SegmentedLogConfig,
+    first_segment: u64,
     state: Mutex<SegmentState>,
     /// Declared last so the file handle closes before the component claim and
     /// the directory ownership are released.
@@ -85,6 +86,15 @@ impl SegmentedFileLogDevice {
     /// The first segment's mandatory header is written and synchronized before
     /// this returns. An existing WAL directory is never adopted.
     pub fn create(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
+        Self::create_at(store, config, 0)
+    }
+
+    pub(super) fn create_at(
+        store: &StoreDirectory,
+        config: SegmentedLogConfig,
+        epoch: u32,
+    ) -> io::Result<Self> {
+        let segment = u64::from(epoch);
         validate_config(config)?;
         let lease = store.claim(StoreComponent::Wal).map_err(store_io)?;
         let incarnation = lease.incarnation();
@@ -96,12 +106,13 @@ impl SegmentedFileLogDevice {
             )
         })?;
         fsync_dir_chain(&directory)?;
-        let file = create_segment(&directory, incarnation, 0, config.sync_class)?;
+        let file = create_segment(&directory, incarnation, segment, config.sync_class)?;
         Ok(Self {
             store: incarnation,
             config,
+            first_segment: segment,
             state: Mutex::new(SegmentState {
-                segment: 0,
+                segment,
                 offset: WAL_HEADER_BYTES as u64,
                 file,
                 dirty_segments: BTreeSet::new(),
@@ -118,20 +129,21 @@ impl SegmentedFileLogDevice {
     /// foreign incarnations fail closed, and a successful open does not report a
     /// durable frontier.
     pub fn open(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
-        Self::open_segments(store, config, false)
+        Self::open_segments(store, config, None)
     }
 
     pub(super) fn open_resident(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
+        epoch: u32,
     ) -> io::Result<Self> {
-        Self::open_segments(store, config, true)
+        Self::open_segments(store, config, Some(epoch))
     }
 
     fn open_segments(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
-        resident: bool,
+        resident: Option<u32>,
     ) -> io::Result<Self> {
         validate_config(config)?;
         let lease = store.claim(StoreComponent::Wal).map_err(store_io)?;
@@ -205,6 +217,7 @@ impl SegmentedFileLogDevice {
         Ok(Self {
             store: incarnation,
             config,
+            first_segment: segments[0],
             state: Mutex::new(SegmentState {
                 segment: final_segment,
                 offset: final_valid_len,
@@ -225,7 +238,7 @@ impl SegmentedFileLogDevice {
     /// synchronize the recovered prefix before publishing its durable frontier.
     pub fn recover_records(&self) -> io::Result<Vec<(Lsn, LogRecord)>> {
         let directory = self._lease.wal_directory();
-        let segments = list_segments(&directory, false)?;
+        let segments = list_segments(&directory, None)?;
         validate_segment_sequence(&segments)?;
         let mut output = Vec::new();
         for segment in segments {
@@ -251,7 +264,11 @@ impl SegmentedFileLogDevice {
         Ok(output)
     }
 
-    /// Reserve the rest of segment zero (or only an interrupted outcome)
+    pub(super) fn resident_epoch(&self) -> u64 {
+        self.first_segment
+    }
+
+    /// Reserve the rest of this epoch (or only an interrupted outcome)
     /// without extending the valid record prefix.
     pub(super) fn reserve_resident(&self, append: Option<u64>) -> io::Result<()> {
         let state = self
@@ -265,7 +282,7 @@ impl SegmentedFileLogDevice {
                 .checked_add(bytes)
                 .ok_or(io::ErrorKind::StorageFull)?,
         };
-        if state.segment != 0 || end > self.config.segment_bytes {
+        if state.segment != self.first_segment || end > self.config.segment_bytes {
             return Err(io::ErrorKind::StorageFull.into());
         }
         if !crate::space::reserve_file(&state.file, end)? {
@@ -283,21 +300,21 @@ impl SegmentedFileLogDevice {
             .state
             .lock()
             .map_err(|_| io::Error::other("WAL state poisoned"))?;
-        if state.segment != 0 || state.offset > self.config.segment_bytes {
-            return Err(corrupt("expected only resident segment zero"));
+        if state.segment != self.first_segment || state.offset > self.config.segment_bytes {
+            return Err(corrupt("unexpected resident segment rotation"));
         }
         Ok(state.offset)
     }
 
     // Capture only the append boundary under the writer's lock. Segment
-    // zero is append-only and retained for this resident store's lifetime.
+    // contents are append-only until exclusive offline recycling.
     pub(super) fn resident_prefix(&self) -> io::Result<Vec<u8>> {
         let end = self.resident_end()?;
-        let path = segment_path(&self._lease.wal_directory(), 0);
+        let path = segment_path(&self._lease.wal_directory(), self.first_segment);
         let mut bytes =
             vec![0; usize::try_from(end).map_err(|_| corrupt("resident WAL too large"))?];
         File::open(&path)?.read_exact(&mut bytes)?;
-        validate_segment_header(&bytes, self.store, 0, &path)?;
+        validate_segment_header(&bytes, self.store, self.first_segment, &path)?;
         Ok(bytes)
     }
 
@@ -566,11 +583,11 @@ fn create_segment(
     Ok(file)
 }
 
-fn segment_path(directory: &Path, segment: u64) -> PathBuf {
+pub(super) fn segment_path(directory: &Path, segment: u64) -> PathBuf {
     directory.join(format!("{SEGMENT_PREFIX}{segment:08x}{SEGMENT_SUFFIX}"))
 }
 
-fn list_segments(directory: &Path, resident: bool) -> io::Result<Vec<u64>> {
+fn list_segments(directory: &Path, resident: Option<u32>) -> io::Result<Vec<u64>> {
     let mut segments = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -590,8 +607,14 @@ fn list_segments(directory: &Path, resident: bool) -> io::Result<Vec<u64>> {
         }
         let segment =
             u64::from_str_radix(encoded, 16).map_err(|_| corrupt("malformed WAL segment ID"))?;
-        if resident && (segment != 0 || !segments.is_empty()) {
-            return Err(corrupt("expected only resident segment zero"));
+        if let Some(epoch) = resident {
+            // Only the manifest-selected segment is a recovery input.
+            // Its neighbour may be an abandoned build or a retired epoch.
+            match segment.abs_diff(u64::from(epoch)) {
+                0 if segments.is_empty() => {}
+                1 => continue,
+                _ => return Err(corrupt("unexpected resident WAL segment")),
+            }
         }
         segments.push(segment);
     }

@@ -14,7 +14,7 @@ const SIZE: u64 =
 const SLOTS: usize = 2 * FRAMES;
 const LIMIT: u64 = HEADER + SLOTS as u64 * SIZE;
 
-pub(super) struct Arena {
+pub(in crate::vnext::resident::redo) struct Arena {
     file: File,
     store: StoreIncarnation,
     pinned: [bool; SLOTS],
@@ -82,6 +82,7 @@ impl Arena {
         let (meta, payload) = page_image::decode_image(&frame, self.store, PAGE_BYTES as u32)?;
         if meta.key() != key
             || meta.location() != location
+            || meta.dependencies().required_wal().segment() != coverage.required_wal().segment()
             || coverage.merged(meta.dependencies()) != coverage
         {
             return Err(Invalid("checkpoint image does not match map"));

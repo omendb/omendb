@@ -140,8 +140,7 @@ fn paused_with_limits(
     mpsc::Sender<()>,
 ) {
     let store = reacquire(path);
-    let wal = SegmentedFileLogDevice::open_resident(&store, CONFIG).unwrap();
-    let undo = UndoStore::open_bounded(&store, CONFIG.sync_class, Some(UNDO)).unwrap();
+    let (wal, undo) = open_epoch(&store).unwrap();
     let replay = redo::Replay::read(&wal, &undo).unwrap();
     let (reached, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();

@@ -226,7 +226,7 @@ impl Core {
             }
         }
 
-        // RDB5 keeps each installation adjacent to its outcome. All page
+        // RDB6 keeps each installation adjacent to its outcome. All page
         // access, undo I/O and image encoding precede the first decision.
         let mut end = group.decide(&mut writer, 0, &leader, projected)?;
         if let Some(installation) = follower {
@@ -248,7 +248,7 @@ impl<'a> Group<'a> {
         writer
             .certify(prepared.reads)
             .map_err(|_| ResidentError::SerializationFailure)?;
-        if writer.last_owner >= MAX_INSTALLS {
+        if writer.last_owner >= writer.epoch_limit {
             return Err(ResidentError::Limit);
         }
         // Prior groups have drained. Each member keeps one status through

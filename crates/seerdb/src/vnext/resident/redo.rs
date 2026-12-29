@@ -5,34 +5,55 @@
 mod checkpoint;
 use super::*;
 use ResidentError::Invalid;
-pub(super) use checkpoint::{checkpoint, initialize};
+pub(super) use checkpoint::{checkpoint, epoch, initialize, recycle};
 use std::collections::BTreeMap;
 
-// Fixed format: authoritative v4 inline trees, 512-byte pages, no reuse.
-// Even the largest legal history fits segment zero; rotation is not recovery.
-const FORMAT: &[u8] = b"RDB5";
-// The empty base has an owner, format and store ID. A full installation
-// also names an undo watermark, directory count and every page. Commit,
+// One WAL segment per epoch. Only a published checkpoint switches epochs.
+const FORMAT: &[u8] = b"RDB6";
+// The epoch seed carries a rollback count and digest. An installation
+// names an undo watermark, directory count and changed pages. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
 const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
-const BASE: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
+const INSTALL_HEADER: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
 pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
 pub(super) const fn install_bytes(pages: usize) -> u64 {
-    BASE + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
+    INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
 }
 pub(super) const WAL_BYTES: u64 = crate::vnext::segment_log::WAL_HEADER_BYTES as u64
-    + BASE
+    + INSTALL_HEADER
+    + 8
+    + 4
     + MAX_INSTALLS * (install_bytes(FRAMES) + OUTCOME);
 
 fn header(store: StoreIncarnation) -> Vec<u8> {
     [FORMAT, store.as_bytes()].concat()
 }
 
-pub(super) fn base(store: StoreIncarnation) -> LogRecord {
-    LogRecord::ResidentInstall {
-        owner: TxnId::new(0),
-        images: header(store),
+// Bind the seed to the exact remapped rollback images. An abandoned
+// attempt can have the same epoch and valid frames but different bytes.
+pub(super) fn base(
+    undo: &UndoStore,
+    start_owner: u64,
+    count: u64,
+) -> Result<LogRecord, ResidentError> {
+    if count > BASE_UNDO as u64 {
+        return Err(Invalid("oversized rollback prefix"));
     }
+    let mut digest = 0;
+    for n in 1..=count {
+        let record = undo.get(VersionId::new(n))?;
+        let payload = record
+            .to_bytes()
+            .map_err(|_| Invalid("invalid rollback image"))?;
+        digest = crc32c::crc32c_append(digest, &payload);
+    }
+    let mut images = header(undo.store());
+    images.extend_from_slice(&count.to_le_bytes());
+    images.extend_from_slice(&digest.to_le_bytes());
+    Ok(LogRecord::ResidentInstall {
+        owner: TxnId::new(start_owner),
+        images,
+    })
 }
 
 pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, OrderedCommitError> {
@@ -76,6 +97,8 @@ pub(super) struct Replay {
     pub(super) cut: CommitSeq,
     undo: u64,
     objects: BTreeMap<StorageObjectId, (u64, ObjectMetadata)>,
+    start_undo: u64,
+    pub(super) start_owner: u64,
     pub(super) last_owner: u64,
     pub(super) seal: Option<LogRecord>,
     pages: BTreeMap<PageKey, Image>,
@@ -101,12 +124,7 @@ impl Replay {
         wal: &SegmentedFileLogDevice,
         undo: &UndoStore,
     ) -> Result<(Self, usize), ResidentError> {
-        let bytes = wal.resident_prefix()?;
-        let (mut state, resume) = checkpoint::load(wal, &bytes, undo)?;
-        state.advance(&bytes, resume, undo, true)?;
-        state.check_tail(undo)?;
-        wal.sync_through(checkpoint::lsn(&bytes)?)?;
-        Ok((state, resume))
+        checkpoint::recover(wal, undo).map(|(state, floor, _)| (state, floor))
     }
 
     // Pairs are adjacent. At a temporary boundary pin a crossing
@@ -124,7 +142,7 @@ impl Replay {
             let LogRecord::ResidentInstall { owner, images } = frame(bytes, &mut offset)? else {
                 return Err(Invalid("expected resident installation"));
             };
-            if owner.get() != self.last_owner + 1 || owner.get() > MAX_INSTALLS {
+            if owner.get() != self.last_owner + 1 || owner.get() > self.start_owner + MAX_INSTALLS {
                 return Err(Invalid("noncontiguous installation history"));
             }
             let input = images
@@ -170,7 +188,7 @@ impl Replay {
         // Follower undo starts only after the leader installation was
         // appended. It may precede the leader outcome, even on a seal retry.
         // At most one batch can extend past the last complete installation.
-        let spare = if self.last_owner < MAX_INSTALLS {
+        let spare = if self.last_owner < self.start_owner + MAX_INSTALLS {
             MAX_WRITES as u64
         } else {
             0
@@ -282,7 +300,7 @@ impl Replay {
         for (&id, &(creator, meta)) in &self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;
             let created = (creator != 0).then_some(CommitSeq::new(creator));
-            tree.validate_resident(buffer, created, self.cut, self.undo)?;
+            tree.validate_resident(buffer, created, self.cut, self.last_owner, self.undo)?;
             objects[slot(id)?]
                 .set(Object {
                     creator: AtomicU64::new(creator),

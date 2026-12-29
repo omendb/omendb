@@ -24,7 +24,7 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RDB5 format logs installed page images and object
+checkpoint. The experimental RDB6 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
@@ -48,8 +48,25 @@ selected map pins slots. A partial unselected image is disposable. Each
 reference binds the exact image checksum; restart also checks store, page,
 offset and WAL/undo coverage. Image sync precedes map publication.
 
-The compact map is rewritten in full. Checkpointing retains the entire WAL
-and undo and does not extend the installation budget.
+The compact map is rewritten in full. An ordinary checkpoint retains
+the epoch's WAL and undo and does not extend the installation budget.
+
+`ResidentDatabase::recycle(path)` requires a closed store. Under the same
+exclusive directory lock it validates the selected state, seals a terminal
+loser if needed, and builds a new epoch. No snapshots survive the handoff.
+Frozen heads no longer need undo. For an aborted head, the new undo file
+keeps just its surviving predecessor, if any. This preserves page layout
+even when that predecessor is larger than the aborted value.
+
+The new WAL seed binds the installer high-water mark and a digest of the
+remapped history. The segment number advances, so LSNs, commit sequences
+and installer IDs never restart. All checkpoint images are replaced out of
+place before the manifest selects the new WAL and undo files. Only then
+can the old files be removed. An interruption may leave a neighbouring
+epoch; reopen follows only the selected manifest. Retrying a completed
+handoff without further installations finishes cleanup without rotating
+again. This needs temporary space for both generations and does not free
+logical pages or compact tree structure.
 
 Two callers can prepare bounded private batches concurrently. Preparation
 checks every input and copies the last write per object and key, preserving
@@ -124,7 +141,7 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RDB5 allows 128 installations including aborts, 32 objects, 32 inline
+RDB6 allows 128 installations per epoch including aborts, 32 objects, 32 inline
 writes per batch and 512 logical 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.
@@ -147,9 +164,10 @@ Before the first installation on each open, the writer asks the filesystem
 to reserve the remaining WAL and undo extents without extending either
 file. The WAL budget covers the empty base and 128 full-directory, all-page
 installations with a commit or abort each. Undo allows one before-image per
-effect, up to 4,096 records. Recovery checks both file bounds and reserves
+effect, up to 4,096 new records plus a bounded rollback prefix carried
+from the previous epoch. Recovery checks both file bounds and reserves
 space for a missing final abort before appending it. Reservation failure
 before installation leaves the store readable and the write retryable.
 Unsupported filesystems cannot accept writes. This does not guarantee
-space after a crash or qualify device failures, WAL recycling or durable
+space after a crash or qualify device failures, online recycling or durable
 page eviction.
