@@ -67,6 +67,7 @@ impl Drop for Group<'_> {
             // follower. A complete prefix may still win during recovery.
             self.db.admission.require_recovery();
             self.db.frontier.require_recovery();
+            self.db.waits.wake();
             *self.db.window.lock().unwrap_or_else(|e| e.into_inner()) = Window::Closed;
         }
     }
@@ -94,6 +95,8 @@ impl Worker {
                 while let Ok(request) = requests.recv() {
                     let result = core.run(request.prepared, request.cancel.as_deref());
                     *core.window.lock().unwrap_or_else(|e| e.into_inner()) = Window::Idle;
+                    // run has dropped every intent and reopened enrollment.
+                    core.waits.wake();
                     let _ = request.reply.send(result);
                 }
             })?;

@@ -157,6 +157,14 @@ fn paused_with_limits(
     (db, device, wait, resume)
 }
 
+fn wait_for_join(db: &ResidentDatabase) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
 pub(super) fn run(path: &Path, point: &str) {
     let (db, device, wait, resume) = paused_store(path, point);
     let old = db.snapshot();
@@ -226,12 +234,9 @@ pub(super) fn run(path: &Path, point: &str) {
             }
             Some(db.commit(&batch))
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for_join(&db);
         if point == "detached" {
+            let deadline = Instant::now() + TIMEOUT;
             while !follower.is_finished() {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
@@ -375,6 +380,7 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
 }
 
 mod certification;
+mod isolation;
 mod pressure;
 
 #[test]

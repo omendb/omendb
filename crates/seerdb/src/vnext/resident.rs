@@ -7,6 +7,8 @@
 mod group;
 mod redo;
 mod spill;
+mod wait;
+pub use wait::{ResidentRecheck, ResidentWait};
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +64,8 @@ impl Default for ResidentLimits {
 pub enum ResidentError {
     #[error("resident transaction cancelled before commit")]
     Cancelled,
+    #[error("resident write intent wait timed out")]
+    WaitTimeout,
     #[error("a resident object read by this snapshot has changed")]
     SerializationFailure,
     #[error("resident transaction exceeds object, record or installation limits")]
@@ -223,6 +227,7 @@ struct Core {
     objects: Directory,
     preparing: Arc<AtomicUsize>,
     window: Mutex<group::Window>,
+    waits: wait::Waits,
     writer: Mutex<Writer>,
     copies: RwLock<()>,
     undo: UndoStore,
@@ -320,6 +325,7 @@ impl ResidentDatabase {
             objects,
             preparing: Arc::new(AtomicUsize::new(0)),
             window: Mutex::new(group::Window::Idle),
+            waits: wait::Waits::default(),
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
                 reservation: Reservation::Wal,

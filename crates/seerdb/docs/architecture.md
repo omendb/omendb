@@ -72,6 +72,19 @@ even if it was absent. A later write anywhere in that object can cause
 `SerializationFailure`; retry from fresh reads. Blind writes alone do not
 register reads. This is a kernel contract, not SQL isolation.
 
+For a conditional mutation, `db.waiter().recheck(object, key, timeout)`
+waits for the current write intent and reads only that target at a fresh
+cut. Use a stable row identity. The original scan keeps its cut. Re-evaluate
+the predicate and assignment, then commit through the returned recheck to
+certify the target's object. It does not certify unrelated statement reads
+or hold a lock through the caller's computation.
+
+At most two callers park without an owner, preparation slot or page pin.
+They wait only on the running group, never on each other. Cancelling a
+wait scope or timing out does not revoke a writer. Publication, abort or
+fencing wakes waiters to check ownership again. This is not a multi-key
+lock manager or a serving SQL isolation guarantee.
+
 The installer screens stale reads before installation and certifies again
 before each decision. The second member must account for the first commit
 even before publication. A late conflict logs an abort, retains physical

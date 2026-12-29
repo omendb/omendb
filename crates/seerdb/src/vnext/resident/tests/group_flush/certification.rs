@@ -56,11 +56,7 @@ fn final_slot_conflict_drains_without_a_new_installation_grant() {
     assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
     std::thread::scope(|scope| {
         let loser = scope.spawn(move || follower.commit(&[put(INDEX, b"x", b"loser")]));
-        let deadline = Instant::now() + TIMEOUT;
-        while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for_join(&db);
         resume.send(()).unwrap();
         assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4);
         resume.send(()).unwrap();
@@ -140,11 +136,7 @@ fn repeated_final_conflicts_retain_loser_splits_and_drain_cold_owners() {
                 writes.push(put(INDEX, b"old", b"loser"));
                 view.commit(&writes)
             });
-            let deadline = Instant::now() + TIMEOUT;
-            while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            wait_for_join(&db);
             resume.send(()).unwrap();
             assert_eq!(
                 wait.recv_timeout(TIMEOUT).unwrap(),
