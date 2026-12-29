@@ -2,7 +2,7 @@
 //!
 //! Structural edits survive their installer. The first committed write
 //! publishes each object's logical existence. Live spill is disposable.
-//! WAL and undo recycling requires exclusive offline ownership.
+//! WAL and undo recycling requires exclusive writer ownership.
 
 mod group;
 mod redo;
@@ -394,7 +394,7 @@ fn open_epoch(
     store: &StoreDirectory,
 ) -> Result<(SegmentedFileLogDevice, UndoStore), ResidentError> {
     let epoch = redo::epoch(store)?;
-    let wal = SegmentedFileLogDevice::open_resident(store, CONFIG, epoch)?;
+    let wal = SegmentedFileLogDevice::open_resident(store, CONFIG, epoch, redo::MAX_FRAME)?;
     let undo = UndoStore::open_epoch(store, CONFIG.sync_class, Some(UNDO), epoch)?;
     Ok((wal, undo))
 }

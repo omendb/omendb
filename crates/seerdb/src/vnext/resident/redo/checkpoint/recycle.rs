@@ -157,12 +157,12 @@ fn build(
     state.start_undo = state.undo;
     let seed = base(&undo, state.start_owner, state.start_undo)?.to_bytes()?;
     wal.sync_through(wal.append(&seed)?)?;
-    let bytes = wal.resident_prefix()?;
+    let prefix = seed_prefix(&wal)?;
     #[cfg(test)]
     tests::checkpoint::stage("segment");
     validate_map(&state)?;
-    let floor = bytes.len();
-    stage_map(&wal, &state, &bytes, floor, &mut arena, file)?;
+    let floor = prefix.end();
+    stage_map(&wal, &state, &prefix, floor, &mut arena, file)?;
     Ok(Some(Rotation {
         wal,
         undo,

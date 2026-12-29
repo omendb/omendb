@@ -24,7 +24,7 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RDB7 format logs installed page images and object
+checkpoint. The experimental RDB8 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
@@ -35,9 +35,19 @@ Earlier resident formats are rejected, not upgraded.
 writer. It replays the suffix since the previous base into a private map,
 forces the WAL through the cut and replaces `resident.base` by synced rename.
 The file contains a complete placement map, directory, undo watermark and
-a checksummed WAL prefix anchor. If the cut ends inside a transaction, replay
+a SHA-256 digest of the WAL prefix. If the cut ends inside a transaction, replay
 resumes at its installation. Only restart can seal a missing terminal outcome.
 The returned decision prefix can lead live visibility and is not an ACK.
+
+Checkpoint and restart stream the captured WAL prefix. They hash covered
+bytes in chunks and decode the replay suffix one frame at a time. A crossing
+installation is applied from the same bytes checked against the digest.
+The digest is independent of the frame CRC32Cs: repeating that CRC over
+complete frames would not distinguish equal-length replacements. This
+checks consistency, not authenticity. Open rejects a frame larger than
+the maximum installation before allocating its payload or trimming a
+torn tail. These bounds limit WAL scratch space, not the replay page map
+or the number of bytes read.
 
 Restart requires the selected base, including for a new empty store. It
 never promotes a scratch build or silently falls back to an older base.
@@ -189,7 +199,7 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RDB7 allows 128 installations per epoch including aborts, 32 objects, 32 inline
+RDB8 allows 128 installations per epoch including aborts, 32 objects, 32 inline
 writes per batch and 512 logical 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.

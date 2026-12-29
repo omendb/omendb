@@ -14,7 +14,9 @@ use std::io::{Read, Write};
 const NAME: &str = "resident.base";
 const BUILD: &str = "resident.build";
 const RESERVE: &str = "resident.reserve";
-const LIMIT: usize = 128 + OBJECTS * 32 + FRAMES * 16;
+// Store header, nine u64 fields, SHA-256 WAL anchor and manifest CRC.
+const FIXED: usize = FORMAT.len() + 16 + 9 * 8 + 32 + 4;
+const LIMIT: usize = FIXED + OBJECTS * 32 + FRAMES * 16;
 
 fn coverage(
     wal: &SegmentedFileLogDevice,
@@ -29,21 +31,30 @@ fn coverage(
     ))
 }
 
-pub(super) fn lsn(wal: &SegmentedFileLogDevice, bytes: &[u8]) -> Result<Lsn, ResidentError> {
-    Lsn::from_wal_position(wal.resident_epoch(), bytes.len() as u64)
+fn lsn(wal: &SegmentedFileLogDevice, prefix: &SegmentReader) -> Result<Lsn, ResidentError> {
+    Lsn::from_wal_position(wal.resident_epoch(), prefix.end() as u64)
         .ok_or(Invalid("invalid checkpoint position"))
+}
+
+fn seed_prefix(wal: &SegmentedFileLogDevice) -> Result<SegmentReader, ResidentError> {
+    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
+    if prefix.end() != WAL_HEADER_BYTES + SEED_BYTES as usize {
+        return Err(Invalid("invalid seed length"));
+    }
+    prefix.hash_through(prefix.end())?;
+    Ok(prefix)
 }
 
 pub(in crate::vnext::resident) fn initialize(
     wal: &SegmentedFileLogDevice,
 ) -> Result<(Replay, usize), ResidentError> {
-    let bytes = wal.resident_prefix()?;
+    let prefix = seed_prefix(wal)?;
     let mut arena = Arena::create(wal)?;
     let state = Replay::default();
     let build = fresh(wal.resident_directory(), BUILD, manifest_bytes(&state))?;
-    stage_map(wal, &state, &bytes, bytes.len(), &mut arena, build)?;
+    stage_map(wal, &state, &prefix, prefix.end(), &mut arena, build)?;
     publish(wal.resident_directory())?;
-    Ok((state, bytes.len()))
+    Ok((state, prefix.end()))
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
@@ -52,22 +63,22 @@ pub(in crate::vnext::resident) fn checkpoint(
 ) -> Result<(CommitSeq, usize), ResidentError> {
     let wal = core.wal.segment();
     let undo = &core.undo;
-    let bytes = wal.resident_prefix()?;
+    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
     #[cfg(test)]
     tests::checkpoint::stage("captured");
     // A prior rename may have succeeded without a confirmed directory
     // sync. Stabilize the selected manifest before reusing any other slot.
     durable_fs::fsync_dir(wal.resident_directory())?;
     let mut arena = Arena::open(wal)?;
-    let (mut state, resume) = load_map(wal, &bytes, undo, &mut arena)?;
-    let resume = state.advance(&bytes, resume, undo, false)?;
+    let (mut state, floor, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
+    let resume = state.advance(&mut prefix, floor, crossing, undo, false)?;
     validate_map(&state)?;
-    wal.sync_through(lsn(wal, &bytes)?)?;
+    wal.sync_through(lsn(wal, &prefix)?)?;
     check_budget(&state, 0, budget)?;
     let build = core.checkpoint_file(&arena, resume, manifest_bytes(&state))?;
     #[cfg(test)]
     tests::checkpoint::stage("created");
-    stage_map(wal, &state, &bytes, resume, &mut arena, build)?;
+    stage_map(wal, &state, &prefix, resume, &mut arena, build)?;
     publish(wal.resident_directory())?;
     Ok((state.cut, resume))
 }
@@ -91,8 +102,7 @@ fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
 }
 
 fn manifest_bytes(state: &Replay) -> u64 {
-    // Store header, ten u64 fields, directory, dense placements, CRC.
-    (FORMAT.len() + 16 + 10 * 8 + state.objects.len() * 32 + state.pages.len() * 16 + 4) as u64
+    (FIXED + state.objects.len() * 32 + state.pages.len() * 16) as u64
 }
 
 // The selected map stays pinned and the candidate is immutable through
@@ -178,20 +188,22 @@ impl Core {
 fn stage_map(
     wal: &SegmentedFileLogDevice,
     state: &Replay,
-    bytes: &[u8],
+    prefix: &SegmentReader,
     resume: usize,
     arena: &mut Arena,
     mut file: File,
 ) -> Result<(), ResidentError> {
+    if prefix.position() != prefix.end() {
+        return Err(Invalid("incomplete checkpoint checksum"));
+    }
     let dependencies = coverage(wal, resume, state.undo)?;
     let mut out = header(wal.store());
     for field in [
         wal.resident_epoch(),
         state.start_owner,
         state.start_undo,
-        bytes.len() as u64,
+        prefix.end() as u64,
         resume as u64,
-        u64::from(crc32c::crc32c(bytes)),
         state.last_owner,
         state.cut.get(),
         state.undo,
@@ -199,6 +211,7 @@ fn stage_map(
     ] {
         out.extend_from_slice(&field.to_le_bytes());
     }
+    out.extend_from_slice(&prefix.anchor()?);
     // Dense logical page IDs give the placement array its canonical order.
     for (id, (creator, meta)) in &state.objects {
         for field in [
@@ -241,12 +254,13 @@ pub(super) fn recover(
     wal: &SegmentedFileLogDevice,
     undo: &UndoStore,
 ) -> Result<(Replay, usize, Arena), ResidentError> {
-    let bytes = wal.resident_prefix()?;
+    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
     let mut arena = Arena::open(wal)?;
-    let (mut state, resume) = load_map(wal, &bytes, undo, &mut arena)?;
-    state.advance(&bytes, resume, undo, true)?;
+    let (mut state, resume, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
+    // Recovery does not publish a new checkpoint; retain the selected floor.
+    state.advance(&mut prefix, resume, crossing, undo, true)?;
     state.check_tail(undo)?;
-    wal.sync_through(lsn(wal, &bytes)?)?;
+    wal.sync_through(lsn(wal, &prefix)?)?;
     Ok((state, resume, arena))
 }
 
@@ -280,10 +294,10 @@ pub(in crate::vnext::resident) fn epoch(store: &StoreDirectory) -> Result<u32, R
 
 fn load_map(
     wal: &SegmentedFileLogDevice,
-    bytes: &[u8],
+    prefix: &mut SegmentReader,
     undo: &UndoStore,
     arena: &mut Arena,
-) -> Result<(Replay, usize), ResidentError> {
+) -> Result<(Replay, usize, Option<LogRecord>), ResidentError> {
     let payload = manifest(wal.resident_directory())?;
     let mut input = checked_payload(&payload, wal.store())?;
     if number(&mut input)? != wal.resident_epoch() {
@@ -295,7 +309,6 @@ fn load_map(
         usize::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint end"))?;
     let resume =
         usize::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint floor"))?;
-    let digest = number(&mut input)?;
     let mut state = Replay {
         start_owner,
         start_undo,
@@ -305,14 +318,13 @@ fn load_map(
         ..Replay::default()
     };
     let count = number(&mut input)?;
-    let prefix = bytes
-        .get(..end)
-        .ok_or(Invalid("missing checkpoint WAL prefix"))?;
-    let mut first = WAL_HEADER_BYTES;
-    if frame(prefix, &mut first)? != base(undo, start_owner, start_undo)?
-        || digest != u64::from(crc32c::crc32c(prefix))
-        || !(first..=end).contains(&resume)
-    {
+    let digest = input.split_off(..32).ok_or(Invalid("short WAL anchor"))?;
+    if end > prefix.end() {
+        return Err(Invalid("missing checkpoint WAL prefix"));
+    }
+    let seed = prefix.record()?;
+    let first = prefix.position();
+    if seed != base(undo, start_owner, start_undo)? || !(first..=end).contains(&resume) {
         return Err(Invalid("invalid checkpoint anchor"));
     }
     let epoch = wal.resident_epoch();
@@ -333,23 +345,30 @@ fn load_map(
         return Err(Invalid("invalid checkpoint bounds"));
     }
     if resume > first {
-        let mut pos = resume
+        let pos = resume
             .checked_sub(OUTCOME as usize)
             .ok_or(Invalid("short checkpoint floor"))?;
-        if !matches!(frame(prefix, &mut pos)?, LogRecord::ResidentOutcome { owner, commit, .. }
+        prefix.hash_through(pos)?;
+        if !matches!(prefix.record()?, LogRecord::ResidentOutcome { owner, commit, .. }
             if owner.get() == state.last_owner && commit.is_none_or(|csn| csn == state.cut))
-            || pos != resume
+            || prefix.position() != resume
         {
             return Err(Invalid("invalid checkpoint decision boundary"));
         }
     }
-    if resume < end {
-        let mut pos = resume;
-        if !matches!(frame(prefix, &mut pos)?, LogRecord::ResidentInstall { owner, .. } if owner.get() == state.last_owner + 1)
-            || pos != end
+    let crossing = if resume < end {
+        let record = prefix.record()?;
+        if !matches!(record, LogRecord::ResidentInstall { owner, .. } if owner.get() == state.last_owner + 1)
+            || prefix.position() != end
         {
             return Err(Invalid("invalid crossing installation"));
         }
+        Some(record)
+    } else {
+        None
+    };
+    if digest != prefix.anchor()? {
+        return Err(Invalid("invalid checkpoint anchor"));
     }
     let dependencies = coverage(wal, resume, state.undo)?;
     let mut previous = StorageObjectId::new(0);
@@ -383,5 +402,5 @@ fn load_map(
         return Err(Invalid("trailing checkpoint bytes"));
     }
     validate_map(&state)?;
-    Ok((state, resume))
+    Ok((state, resume, crossing))
 }

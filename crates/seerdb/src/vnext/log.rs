@@ -12,7 +12,7 @@ use super::{CommitSeq, Lsn, StorageObjectId, TxnId};
 
 const LOG_FORMAT_VERSION: u16 = 2;
 const HEADER_CHECKSUM_OFFSET: usize = 8;
-const RECORD_HEADER_SIZE: usize = 12; // length + version + kind + flags + header CRC
+pub(super) const RECORD_HEADER_SIZE: usize = 12; // length + version + kind + flags + header CRC
 const RECORD_TRAILER_SIZE: usize = 4; // whole-record CRC32C
 const MIN_RECORD_LENGTH: usize = RECORD_HEADER_SIZE - 4 + RECORD_TRAILER_SIZE;
 /// Smallest complete framed vNext record, used to bound WAL segment capacity.
@@ -317,21 +317,11 @@ pub fn parse_log_prefix_frames(bytes: &[u8]) -> (Vec<ParsedLogRecord>, LogParseS
 
 /// Advance only over a complete, verified frame. Callers may discard each
 /// decoded record before decoding the next one.
-pub(super) fn next_frame(
-    bytes: &[u8],
-    offset: &mut usize,
-) -> Result<ParsedLogRecord, LogParseStatus> {
+fn next_frame(bytes: &[u8], offset: &mut usize) -> Result<ParsedLogRecord, LogParseStatus> {
     use LogParseStatus::{Corrupt, Incomplete};
     let rest = bytes.get(*offset..).ok_or(Corrupt)?;
     let header = rest.get(..RECORD_HEADER_SIZE).ok_or(Incomplete)?;
-    if !valid_record_header(header) {
-        return Err(Corrupt);
-    }
-    let length = read_u32(header, 0).ok_or(Corrupt)? as usize;
-    if length < MIN_RECORD_LENGTH {
-        return Err(Corrupt);
-    }
-    let total = 4usize.checked_add(length).ok_or(Corrupt)?;
+    let total = frame_size(header).ok_or(Corrupt)?;
     let frame = rest.get(..total).ok_or(Incomplete)?;
     let record = decode_complete_record(frame).ok_or(Corrupt)?;
     *offset += total;
@@ -339,6 +329,18 @@ pub(super) fn next_frame(
         record,
         end_offset: *offset as u64,
     })
+}
+
+/// Validate the header checksum before trusting a length for allocation
+/// or treating missing payload bytes as a torn tail.
+pub(super) fn frame_size(header: &[u8]) -> Option<usize> {
+    if !valid_record_header(header) {
+        return None;
+    }
+    let length = read_u32(header, 0)? as usize;
+    (length >= MIN_RECORD_LENGTH)
+        .then_some(length)?
+        .checked_add(4)
 }
 
 fn valid_record_header(header: &[u8]) -> bool {
@@ -386,14 +388,8 @@ fn encode_commit_payload(decision: CommitDecision) -> Vec<u8> {
     payload
 }
 
-fn decode_complete_record(frame: &[u8]) -> Option<LogRecord> {
-    if frame.len() < RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE
-        || !valid_record_header(&frame[..RECORD_HEADER_SIZE])
-    {
-        return None;
-    }
-    let length = u32::from_le_bytes(frame[0..4].try_into().ok()?) as usize;
-    if length < MIN_RECORD_LENGTH || frame.len() != 4usize.checked_add(length)? {
+pub(super) fn decode_complete_record(frame: &[u8]) -> Option<LogRecord> {
+    if frame_size(frame.get(..RECORD_HEADER_SIZE)?)? != frame.len() {
         return None;
     }
     let payload_end = frame.len().checked_sub(RECORD_TRAILER_SIZE)?;

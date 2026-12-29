@@ -474,6 +474,107 @@ fn unselected_torn_image_is_reusable_but_a_selected_image_is_mandatory() {
 }
 
 #[test]
+fn impossible_frame_size_is_not_a_repairable_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    drop(db);
+    let wal = dir.path().join("wal/wal-00000000.seg");
+    let mut bytes = fs::read(&wal).unwrap();
+    let end = bytes.len();
+    let make_frame = |size: usize| {
+        let mut frame = LogRecord::ResidentInstall {
+            owner: TxnId::new(2),
+            images: vec![0; size - crate::vnext::log::MIN_RECORD_BYTES - 8],
+        }
+        .to_bytes()
+        .unwrap();
+        assert_eq!(frame.len(), size);
+        frame.truncate(crate::vnext::log::RECORD_HEADER_SIZE);
+        frame
+    };
+    // Both headers are valid and both lengths fit in the segment. Only
+    // the second could have been emitted by an admitted installation.
+    let max = redo::install_bytes(FRAMES) as usize;
+    bytes.extend(make_frame(max + 1));
+    fs::write(&wal, &bytes).unwrap();
+    assert!(
+        matches!(reopen(dir.path()), Err(ResidentError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(&wal).unwrap(), bytes);
+    bytes.truncate(end);
+    bytes.extend(make_frame(max));
+    fs::write(&wal, &bytes).unwrap();
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(fs::metadata(&wal).unwrap().len(), end as u64);
+    update(&db);
+    drop(db);
+    assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 2);
+}
+
+#[test]
+fn checkpoint_binds_covered_wal_content_not_just_valid_frame_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, b"r", b"before")]).unwrap();
+    for i in 0..100u8 {
+        db.commit(&[put(ROWS, b"r", &[i])]).unwrap();
+    }
+    db.checkpoint().unwrap();
+    let wal = path.join("wal/wal-00000000.seg");
+    assert!(fs::metadata(&wal).unwrap().len() > 64 * 1024);
+    // Extend the digest beyond a multi-chunk anchor and replay a suffix.
+    db.commit(&[put(ROWS, b"s", b"after")]).unwrap();
+    db.checkpoint().unwrap();
+    db.commit(&[put(ROWS, b"t", b"suffix")]).unwrap();
+    drop(db);
+    let valid = fs::read(&wal).unwrap();
+    let (header, body) = valid.split_at(crate::vnext::segment_log::WAL_HEADER_BYTES);
+    let (mut records, status) = parse_log_prefix(body);
+    assert_eq!(status, LogParseStatus::Complete);
+    let [
+        _,
+        LogRecord::ResidentInstall { images, .. },
+        LogRecord::ResidentOutcome { digest, .. },
+        ..,
+    ] = records.as_mut_slice()
+    else {
+        panic!("missing first pair");
+    };
+    // A different equal-width first value, with a matching outcome and
+    // fresh frame checksums. The last boundary still matches the map.
+    let pos = images.windows(6).position(|v| v == b"before").unwrap();
+    images[pos..pos + 6].copy_from_slice(b"staler");
+    *digest = crc32c::crc32c(images);
+    let mut stale = header.to_vec();
+    for record in records {
+        stale.extend(record.to_bytes().unwrap());
+    }
+    assert_eq!(stale.len(), valid.len());
+    assert_ne!(stale, valid);
+    fs::write(&wal, &stale).unwrap();
+    assert!(matches!(
+        reopen(path),
+        Err(ResidentError::Invalid("invalid checkpoint anchor"))
+    ));
+    assert_eq!(fs::read(&wal).unwrap(), stale);
+    fs::write(&wal, valid).unwrap();
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"t").unwrap(),
+        Some(b"suffix".to_vec())
+    );
+    db.commit(&[put(ROWS, b"r", b"ok")]).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"ok".to_vec())
+    );
+}
+
+#[test]
 fn selected_base_is_mandatory_and_pins_its_wal_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

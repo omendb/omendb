@@ -10,13 +10,14 @@
 //! and truncates only an incomplete suffix on the final segment; complete
 //! corruption fails closed.
 
-use super::log::{MIN_RECORD_BYTES, next_frame};
+mod reader;
+use super::log::MIN_RECORD_BYTES;
 use super::store::ComponentLease;
 use super::{
-    LogDevice, LogParseStatus, LogRecord, Lsn, StoreComponent, StoreDirectory, StoreError,
-    StoreIncarnation, parse_log_prefix_frames,
+    LogDevice, LogRecord, Lsn, StoreComponent, StoreDirectory, StoreError, StoreIncarnation,
 };
 use durable_fs::{SyncClass, fsync_dir, fsync_dir_chain, sync_file_all, sync_file_data};
+pub(super) use reader::SegmentReader;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -137,21 +138,23 @@ impl SegmentedFileLogDevice {
     /// foreign incarnations fail closed, and a successful open does not report a
     /// durable frontier.
     pub fn open(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
-        Self::open_segments(store, config, None)
+        Self::open_segments(store, config, None, config.segment_bytes)
     }
 
     pub(super) fn open_resident(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
         epoch: u32,
+        max_frame: u64,
     ) -> io::Result<Self> {
-        Self::open_segments(store, config, Some(epoch))
+        Self::open_segments(store, config, Some(epoch), max_frame)
     }
 
     fn open_segments(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
         resident: Option<u32>,
+        max_frame: u64,
     ) -> io::Result<Self> {
         validate_config(config)?;
         let lease = Arc::new(store.claim(StoreComponent::Wal).map_err(store_io)?);
@@ -176,36 +179,24 @@ impl SegmentedFileLogDevice {
         let mut final_valid_len = 0u64;
         for &segment in &segments {
             let path = segment_path(&directory, segment);
-            let bytes = read_segment(&path, config.segment_bytes)?;
-            validate_segment_header(&bytes, incarnation, segment, &path)?;
-            let body = &bytes[WAL_HEADER_BYTES..];
-            let mut offset = 0;
-            let status = loop {
-                if offset == body.len() {
-                    break LogParseStatus::Complete;
-                }
-                if let Err(status) = next_frame(body, &mut offset) {
-                    break status;
-                }
-            };
-            match status {
-                LogParseStatus::Complete => {
-                    if segment == final_segment {
-                        final_valid_len = bytes.len() as u64;
+            let mut reader = SegmentReader::open(
+                &path,
+                incarnation,
+                segment,
+                config.segment_bytes,
+                max_frame,
+                None,
+            )?;
+            while reader.position() < reader.end() {
+                if reader.scan()?.is_none() {
+                    if segment != final_segment {
+                        return Err(corrupt("incomplete nonfinal WAL segment"));
                     }
-                }
-                LogParseStatus::Incomplete if segment == final_segment => {
-                    final_valid_len = WAL_HEADER_BYTES as u64 + offset as u64;
-                }
-                LogParseStatus::Incomplete => {
-                    return Err(corrupt(
-                        "nonfinal WAL segment is not a complete record prefix",
-                    ));
-                }
-                LogParseStatus::Corrupt => {
-                    return Err(corrupt("WAL record region is corrupt"));
+                    break;
                 }
             }
+            reader.check_length()?;
+            final_valid_len = reader.position() as u64;
         }
 
         let path = segment_path(&directory, final_segment);
@@ -251,23 +242,21 @@ impl SegmentedFileLogDevice {
         let mut output = Vec::new();
         for segment in segments {
             let path = segment_path(&directory, segment);
-            let bytes = read_segment(&path, self.config.segment_bytes)?;
-            validate_segment_header(&bytes, self.store, segment, &path)?;
-            let (frames, status) = parse_log_prefix_frames(&bytes[WAL_HEADER_BYTES..]);
-            if status != LogParseStatus::Complete {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WAL segment is not a complete valid record prefix",
-                ));
+            let mut reader = SegmentReader::open(
+                &path,
+                self.store,
+                segment,
+                self.config.segment_bytes,
+                self.config.segment_bytes,
+                None,
+            )?;
+            while reader.position() < reader.end() {
+                let record = reader.record()?;
+                let lsn = Lsn::from_wal_position(segment, reader.position() as u64)
+                    .ok_or_else(|| corrupt("WAL record LSN overflow"))?;
+                output.push((lsn, record));
             }
-            for frame in frames {
-                let lsn = frame
-                    .end_lsn(segment, WAL_HEADER_BYTES as u64)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "WAL record LSN overflow")
-                    })?;
-                output.push((lsn, frame.into_record()));
-            }
+            reader.check_length()?;
         }
         Ok(output)
     }
@@ -315,15 +304,18 @@ impl SegmentedFileLogDevice {
     }
 
     // Capture only the append boundary under the writer's lock. Segment
-    // contents are append-only until exclusive offline recycling.
-    pub(super) fn resident_prefix(&self) -> io::Result<Vec<u8>> {
+    // contents are append-only for the lifetime of this checkpoint.
+    pub(super) fn resident_prefix(&self, max_frame: u64) -> io::Result<SegmentReader> {
         let end = self.resident_end()?;
         let path = segment_path(&self._lease.wal_directory(), self.first_segment);
-        let mut bytes =
-            vec![0; usize::try_from(end).map_err(|_| corrupt("resident WAL too large"))?];
-        File::open(&path)?.read_exact(&mut bytes)?;
-        validate_segment_header(&bytes, self.store, self.first_segment, &path)?;
-        Ok(bytes)
+        SegmentReader::open(
+            &path,
+            self.store,
+            self.first_segment,
+            self.config.segment_bytes,
+            max_frame,
+            Some(end),
+        )
     }
 
     /// Store incarnation bound to this device.
@@ -535,40 +527,6 @@ fn validate_config(config: SegmentedLogConfig) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn validate_segment_header(
-    bytes: &[u8],
-    expected_store: StoreIncarnation,
-    expected_segment: u64,
-    path: &Path,
-) -> io::Result<()> {
-    if bytes.len() < WAL_HEADER_BYTES {
-        return Err(corrupt("WAL segment is shorter than its mandatory header"));
-    }
-    decode_wal_header(
-        &bytes[..WAL_HEADER_BYTES],
-        expected_store,
-        expected_segment,
-        path,
-    )
-}
-
-fn read_segment(path: &Path, segment_bytes: u64) -> io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
-    if length > segment_bytes || length > Lsn::MAX_OFFSET {
-        return Err(corrupt("WAL segment exceeds configured or LSN size bound"));
-    }
-    let capacity =
-        usize::try_from(length).map_err(|_| corrupt("WAL segment does not fit address space"))?;
-    // Never grow the recovery buffer beyond the checked segment length.
-    let mut bytes = vec![0; capacity];
-    file.read_exact(&mut bytes)?;
-    if file.read(&mut [0])? != 0 {
-        return Err(corrupt("WAL segment grew during recovery"));
-    }
-    Ok(bytes)
 }
 
 fn create_segment(

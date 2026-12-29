@@ -4,14 +4,14 @@
 
 mod checkpoint;
 use super::*;
+use crate::vnext::segment_log::SegmentReader;
 use ResidentError::Invalid;
 pub(super) use checkpoint::{checkpoint, epoch, initialize, recycle};
 use std::collections::BTreeMap;
 
 // One WAL segment per epoch. Only a published checkpoint switches epochs.
-// RDB7 permits a committed empty root after tombstone reclamation.
-// Older readers distinguish deletion from physical absence.
-const FORMAT: &[u8] = b"RDB7";
+// RDB8 binds the selected WAL prefix with an independent SHA-256 digest.
+const FORMAT: &[u8] = b"RDB8";
 // The epoch seed carries a rollback count and digest. An installation
 // names an undo watermark, directory count and changed pages. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
@@ -22,9 +22,11 @@ pub(super) const fn install_bytes(pages: usize) -> u64 {
     INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
 }
 const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 4;
+pub(super) const MAX_FRAME: u64 = install_bytes(FRAMES);
 pub(super) const WAL_BYTES: u64 = crate::vnext::segment_log::WAL_HEADER_BYTES as u64
     + SEED_BYTES
-    + MAX_INSTALLS * (install_bytes(FRAMES) + OUTCOME);
+    + MAX_INSTALLS * (MAX_FRAME + OUTCOME);
+const _: () = assert!(WAL_BYTES <= Lsn::MAX_OFFSET);
 
 fn header(store: StoreIncarnation) -> Vec<u8> {
     [FORMAT, store.as_bytes()].concat()
@@ -114,12 +116,6 @@ fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
     ))
 }
 
-fn frame(bytes: &[u8], offset: &mut usize) -> Result<LogRecord, ResidentError> {
-    crate::vnext::log::next_frame(bytes, offset)
-        .map(|frame| frame.into_record())
-        .map_err(|_| Invalid("invalid resident frame"))
-}
-
 impl Replay {
     pub(super) fn read(
         wal: &SegmentedFileLogDevice,
@@ -132,15 +128,22 @@ impl Replay {
     // installation from its first byte; only startup can declare a loser.
     fn advance(
         &mut self,
-        bytes: &[u8],
+        wal: &mut SegmentReader,
         mut offset: usize,
+        mut crossing: Option<LogRecord>,
         undo: &UndoStore,
         terminal: bool,
     ) -> Result<usize, ResidentError> {
         let expected = header(undo.store());
-        while offset < bytes.len() {
+        while offset < wal.end() {
             let start = offset;
-            let LogRecord::ResidentInstall { owner, images } = frame(bytes, &mut offset)? else {
+            // Apply the exact crossing frame checked against the anchor.
+            let install = match crossing.take() {
+                Some(record) => record,
+                None => wal.record()?,
+            };
+            offset = wal.position();
+            let LogRecord::ResidentInstall { owner, images } = install else {
                 return Err(Invalid("expected resident installation"));
             };
             if owner.get() != self.last_owner + 1 || owner.get() > self.start_owner + MAX_INSTALLS {
@@ -150,11 +153,11 @@ impl Replay {
                 .strip_prefix(expected.as_slice())
                 .ok_or(Invalid("wrong store or format"))?;
             let digest = crc32c::crc32c(&images);
-            if offset == bytes.len() && !terminal {
+            if offset == wal.end() && !terminal {
                 return Ok(start);
             }
             self.last_owner = owner.get();
-            if offset == bytes.len() {
+            if offset == wal.end() {
                 self.seal = Some(LogRecord::ResidentOutcome {
                     owner,
                     commit: None,
@@ -167,10 +170,11 @@ impl Replay {
                 owner: actual,
                 commit,
                 digest: actual_digest,
-            } = frame(bytes, &mut offset)?
+            } = wal.record()?
             else {
                 return Err(Invalid("missing interior outcome"));
             };
+            offset = wal.position();
             if actual != owner || actual_digest != digest {
                 return Err(Invalid("outcome does not match installation"));
             }
