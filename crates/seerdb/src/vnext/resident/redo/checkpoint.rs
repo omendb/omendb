@@ -15,8 +15,8 @@ use std::io::{Read, Write};
 const NAME: &str = "resident.base";
 const BUILD: &str = "resident.build";
 const RESERVE: &str = "resident.reserve";
-// Store header, nine u64 fields, SHA-256 WAL anchor and manifest CRC.
-const FIXED: usize = HEADER_BYTES + 9 * 8 + 32 + 4;
+// Store header, nine u64 fields, WAL and undo anchors and manifest CRC.
+const FIXED: usize = HEADER_BYTES + 9 * 8 + 64 + 4;
 const LIMIT: usize = FIXED + OBJECTS * 32 + FRAMES * 32;
 
 fn coverage(
@@ -229,6 +229,7 @@ fn stage_map(
         out.extend_from_slice(&field.to_le_bytes());
     }
     out.extend_from_slice(&prefix.anchor()?);
+    out.extend_from_slice(&state.undo_digest.0);
     // Dense logical page IDs give the placement array its canonical order.
     for (id, (creator, meta)) in &state.objects {
         for field in [
@@ -380,25 +381,27 @@ struct Selected {
     state: Replay,
     floor: usize,
     crossing: Option<LogRecord>,
-    rollback_digest: u32,
+    rollback_digest: UndoDigest,
 }
 
 impl Selected {
-    // Hash only the inherited rollback records. Check every covered
-    // overflow reference, even if no current head needs it. The open scan
-    // can also see later frames: their pages arrive during WAL replay.
+    // Check both the seed and the map's cut in the same pass, including
+    // overflow references no current head needs. The open scan can also
+    // see later frames: their pages arrive during WAL replay.
     fn verify_history<T>(
         &self,
         scan: impl FnOnce(u64, &mut undo_store::Visitor<'_>) -> Result<T, UndoStoreError>,
     ) -> Result<T, ResidentError> {
         let state = &self.state;
-        let mut digest = 0;
+        let mut digest = UndoDigest::default();
+        let mut rollback = digest;
         let mut seen = 0;
         let result = scan(state.undo, &mut |id, payload, record| {
             if id.get() <= state.undo {
                 seen = id.get();
-                if seen <= state.start_undo {
-                    digest = crc32c::crc32c_append(digest, payload);
+                digest.extend(payload);
+                if seen == state.start_undo {
+                    rollback = digest;
                 }
                 state.check_value(record, |_| true).map_err(|_| {
                     UndoStoreError::Corruption("invalid checkpoint overflow dependency")
@@ -409,8 +412,11 @@ impl Selected {
         if seen != state.undo {
             return Err(Invalid("invalid checkpoint bounds"));
         }
-        if self.rollback_digest != digest {
+        if self.rollback_digest != rollback {
             return Err(Invalid("invalid checkpoint anchor"));
+        }
+        if digest != state.undo_digest {
+            return Err(Invalid("checkpoint undo mismatch"));
         }
         Ok(result)
     }
@@ -446,6 +452,7 @@ fn load_map(
     };
     let count = number(&mut input)?;
     let digest = input.split_off(..32).ok_or(Invalid("short WAL anchor"))?;
+    state.undo_digest = undo_anchor(&mut input)?;
     if end > prefix.end() {
         return Err(Invalid("missing checkpoint WAL prefix"));
     }
@@ -456,7 +463,7 @@ fn load_map(
         let LogRecord::ResidentInstall { images, .. } = &seed else {
             return Err(Invalid("invalid checkpoint anchor"));
         };
-        let digest = u32::from_le_bytes(
+        let digest = UndoDigest(
             *images
                 .last_chunk()
                 .ok_or(Invalid("short rollback digest"))?,

@@ -8,16 +8,17 @@ use crate::vnext::segment_log::SegmentReader;
 use ResidentError::Invalid;
 pub(super) use checkpoint::{checkpoint, initialize, open_epoch, recycle};
 use std::collections::BTreeMap;
+use undo_store::UndoDigest;
 
 // One WAL segment per epoch. Only a published checkpoint switches epochs.
 // The epoch seed carries a rollback count and digest. An installation
-// names an undo watermark, directory count and changed pages. Commit,
+// names an undo watermark and digest, directory count and changed pages. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
 const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
 const HEADER_BYTES: usize = Layout::Standard.magic().len() + 16;
 const INSTALL_HEADER: u64 = FRAME + 8 + HEADER_BYTES as u64;
 pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
-const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 4;
+const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 32;
 const _: () = assert!(Layout::Standard.wal_bytes() <= Lsn::MAX_OFFSET);
 
 // One existing leaf per effect. Each split adds a sibling and may
@@ -36,7 +37,7 @@ impl Layout {
     }
 
     pub(super) const fn install_bytes(self, pages: usize) -> u64 {
-        INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * self.wal_image_bytes()
+        INSTALL_HEADER + 16 + 32 + OBJECTS as u64 * 32 + pages as u64 * self.wal_image_bytes()
     }
 
     pub(super) const fn max_frame(self) -> u64 {
@@ -63,39 +64,16 @@ impl Layout {
 
 // Bind the seed to the exact remapped rollback images. An abandoned
 // attempt can have the same epoch and valid frames but different bytes.
-pub(super) fn base(
-    layout: Layout,
-    undo: &UndoStore,
-    start_owner: u64,
-    count: u64,
-) -> Result<LogRecord, ResidentError> {
-    if count > layout.base_undo() as u64 {
-        return Err(Invalid("oversized rollback prefix"));
-    }
-    let mut digest = 0;
-    undo.visit_prefix(count, &mut |_, payload, _| {
-        digest = crc32c::crc32c_append(digest, payload);
-        Ok(())
-    })?;
-    Ok(seed_record(
-        layout,
-        undo.store(),
-        start_owner,
-        count,
-        digest,
-    ))
-}
-
-fn seed_record(
+pub(super) fn seed_record(
     layout: Layout,
     store: StoreIncarnation,
     start_owner: u64,
     count: u64,
-    digest: u32,
+    digest: UndoDigest,
 ) -> LogRecord {
     let mut images = layout.header(store);
     images.extend_from_slice(&count.to_le_bytes());
-    images.extend_from_slice(&digest.to_le_bytes());
+    images.extend_from_slice(&digest.0);
     LogRecord::ResidentInstall {
         owner: TxnId::new(start_owner),
         images,
@@ -111,8 +89,9 @@ pub(super) fn capture(
 ) -> Result<Vec<u8>, OrderedCommitError> {
     let mut out = db.layout.header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
-    let undo = db.undo.durable_version().map_or(0, VersionId::get);
+    let (undo, digest) = db.undo.resident_prefix()?;
     out.extend_from_slice(&undo.to_le_bytes());
+    out.extend_from_slice(&digest.0);
     out.extend_from_slice(&(objects().count() as u64).to_le_bytes());
     for obj in objects() {
         let meta = obj.tree.metadata();
@@ -167,12 +146,22 @@ pub(super) struct Replay {
     pub(super) layout: Layout,
     pub(super) cut: CommitSeq,
     undo: u64,
+    pub(super) undo_digest: UndoDigest,
     objects: BTreeMap<StorageObjectId, (u64, ObjectMetadata)>,
     start_undo: u64,
     pub(super) start_owner: u64,
     pub(super) last_owner: u64,
     pub(super) seal: Option<LogRecord>,
     pages: BTreeMap<PageKey, Image>,
+}
+
+fn undo_anchor(input: &mut &[u8]) -> Result<UndoDigest, ResidentError> {
+    Ok(UndoDigest(
+        input
+            .split_off(..32)
+            .and_then(|b| b.try_into().ok())
+            .ok_or(Invalid("short undo anchor"))?,
+    ))
 }
 
 fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
@@ -273,6 +262,7 @@ impl Replay {
         history: &UndoStore,
     ) -> Result<(), ResidentError> {
         let undo = number(&mut input)?;
+        let expected = undo_anchor(&mut input)?;
         let count = number(&mut input)?;
         if !(self.undo..=self.undo + MAX_WRITES as u64).contains(&undo)
             || !(1..=OBJECTS as u64).contains(&count)
@@ -284,7 +274,7 @@ impl Replay {
         }
         // Every predecessor must already be independent of the live table.
         for version in self.undo + 1..=undo {
-            let record = history.get(VersionId::new(version))?;
+            let record = history.read(VersionId::new(version), Some(&mut self.undo_digest))?;
             self.check_value(&record, |_| true)?;
             if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
                 || !record
@@ -293,6 +283,9 @@ impl Replay {
             {
                 return Err(Invalid("invalid resident history owner"));
             }
+        }
+        if self.undo_digest != expected {
+            return Err(Invalid("installation undo mismatch"));
         }
         let mut total = 0;
         let mut previous = StorageObjectId::new(0);

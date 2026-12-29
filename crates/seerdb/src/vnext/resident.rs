@@ -40,9 +40,9 @@ enum Layout {
 impl Layout {
     const fn magic(self) -> &'static [u8; 4] {
         match self {
-            Self::Standard => b"RD10",
+            Self::Standard => b"RD11",
             #[cfg(test)]
-            Self::Tiny => b"T510",
+            Self::Tiny => b"T511",
         }
     }
 
@@ -157,7 +157,7 @@ pub enum ResidentError {
 }
 
 /// One write. Object IDs are 1..=32; None installs a tombstone.
-/// RD10 permits keys up to 955 bytes and values up to 64 KiB. Values
+/// RD11 permits keys up to 955 bytes and values up to 64 KiB. Values
 /// exceeding the combined 955-byte inline budget use immutable pages.
 pub struct ResidentWrite<'a> {
     pub object: StorageObjectId,
@@ -343,7 +343,7 @@ impl ResidentDatabase {
         let config = layout.config();
         let undo = UndoStore::create(&store, config.sync_class)?;
         let wal = Arc::new(SegmentedFileLogDevice::create(&store, config)?);
-        let base = redo::base(layout, &undo, 0, 0)?.to_bytes()?;
+        let base = redo::seed_record(layout, undo.store(), 0, 0, Default::default()).to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
         let initial = redo::initialize(layout, &wal)?;
         Self::assemble(undo, wal, initial, limits)
@@ -430,7 +430,7 @@ impl ResidentDatabase {
             wal.reserve(redo::OUTCOME)?;
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
-        undo.trim_resident_tail(retained)?;
+        undo.trim_resident_tail(retained, replay.undo_digest)?;
         let core = Arc::new(Core {
             layout,
             limits,

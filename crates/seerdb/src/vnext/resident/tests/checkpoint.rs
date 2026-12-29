@@ -380,6 +380,92 @@ fn rollback_seed_and_covered_overflow_share_one_frame_pass() {
 }
 
 #[test]
+fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
+    for (epoch, sealed, covered) in [(0, false, false), (1, true, false), (1, true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+        drop(db);
+        crash(path, "wide-loser");
+        let frame = fs::read(undo_store::epoch_path(path, 0)).unwrap().len()
+            - undo_store::UNDO_HEADER_BYTES;
+        if epoch == 1 {
+            // Keep a real rollback seed, then create a new loser whose
+            // same-width predecessor lies beyond that protected seed.
+            let mut db = reopen(path).unwrap();
+            db.rotate(u64::MAX).unwrap();
+            assert_eq!(db.core.undo.durable_version(), Some(VersionId::new(1)));
+            db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+            drop(db);
+            crash(path, "wide-loser");
+        }
+        let live = sealed.then(|| {
+            let db = reopen(path).unwrap();
+            if covered {
+                db.checkpoint().unwrap();
+            }
+            db
+        });
+        let wal = crate::vnext::segment_log::segment_path(&path.join("wal"), epoch.into());
+        let before = fs::read(&wal).unwrap();
+        let undo = undo_store::epoch_path(path, epoch);
+        let original = fs::read(&undo).unwrap();
+        let mut stale = original.clone();
+        let end = stale.len() - 4;
+        assert_eq!(&stale[end - 3..end], b"old");
+        stale[end - 3..end].copy_from_slice(b"bad");
+        let crc = crc32c::crc32c(&stale[stale.len() - frame..end]);
+        stale[end..].copy_from_slice(&crc.to_le_bytes());
+        let selected = fs::read(path.join("resident.base")).unwrap();
+        fs::write(&undo, &stale).unwrap();
+        let expected = if covered {
+            "checkpoint undo mismatch"
+        } else {
+            "installation undo mismatch"
+        };
+        let rejected = |err| {
+            assert!(
+                matches!(err, ResidentError::Invalid(reason) if reason == expected),
+                "{err:?}"
+            )
+        };
+        if let Some(mut db) = live {
+            rejected(db.checkpoint().unwrap_err());
+            rejected(db.rotate(u64::MAX).unwrap_err());
+        }
+        rejected(reopen(path).err().unwrap());
+        rejected(after_release(|| ResidentDatabase::recycle(path)).unwrap_err());
+        // A torn outcome may be removed but must not be replaced by a seal.
+        let after = fs::read(&wal).unwrap();
+        assert!(before.starts_with(&after));
+        assert_eq!(
+            before.len() - after.len(),
+            if sealed {
+                0
+            } else {
+                redo::OUTCOME as usize / 2
+            }
+        );
+        assert_eq!(fs::read(path.join("resident.base")).unwrap(), selected);
+        assert_eq!(fs::read(&undo).unwrap(), stale);
+        fs::write(&undo, original).unwrap();
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(b"old".to_vec())
+        );
+        db.commit(&[put(ROWS, b"r", b"next")]).unwrap();
+        drop(db);
+        assert_eq!(
+            reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(b"next".to_vec())
+        );
+    }
+}
+
+#[test]
 fn missing_checkpoint_history_is_not_replaced_by_a_newer_tree() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();

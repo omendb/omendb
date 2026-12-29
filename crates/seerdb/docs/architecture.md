@@ -24,7 +24,7 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RD10 format logs installed page images and object
+checkpoint. The experimental RD11 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
@@ -36,8 +36,8 @@ Earlier resident formats are rejected, not upgraded.
 `checkpoint()` captures a complete WAL frame boundary without draining the
 writer. It replays the suffix since the previous base into a private map,
 forces the WAL through the cut and replaces `resident.base` by synced rename.
-The file contains a complete placement map, directory, undo watermark and
-a SHA-256 digest of the WAL prefix. If the cut ends inside a transaction, replay
+The file contains a complete placement map, directory, undo watermark
+and separate digests of the covered WAL and undo prefixes. If the cut ends inside a transaction, replay
 resumes at its installation. Only restart can seal a missing terminal outcome.
 The returned decision prefix can lead live visibility and is not an ACK.
 
@@ -60,8 +60,16 @@ selected map pins slots. A partial unselected image is disposable. Each
 reference binds the exact image checksum; restart also checks store, page,
 offset and WAL/undo coverage. Image sync precedes map publication.
 
-Open checks the rollback seed and covered overflow dependencies during
-the mandatory undo index scan. Later frames may need pages from WAL replay,
+Each installation binds the durable undo watermark and a running digest
+of the exact predecessor payloads. Starting with 32 zero bytes, each step
+computes SHA-256 of the previous digest followed by one encoded record
+in version order. The writer uses the bytes it appended, before staging
+a follower. Replay verifies the digest before accepting the installation,
+including a terminal loser. This prevents a valid but stale before-image
+from changing the value recovered after an abort.
+
+Open checks the digest at both the rollback seed and the selected cut,
+along with covered overflow dependencies, during the undo index scan. Later frames may need pages from WAL replay,
 so only the selected prefix is checked against the checkpoint map. Live
 checkpoint and rotation revalidate that prefix from the file in one pass,
 reading at most 64 KiB per lock acquisition and checking records after
@@ -223,7 +231,7 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RD10 allows 128 installations per epoch including aborts, 32 objects,
+RD11 allows 128 installations per epoch including aborts, 32 objects,
 32 writes per batch and 512 logical 4 KiB pages shared by trees and values.
 Keys may occupy up to 955 bytes and values up to 64 KiB. A combined
 key and value of at most 955 bytes fits inline: a quarter of the 4,032

@@ -165,7 +165,8 @@ fn build(
     #[cfg(test)]
     tests::checkpoint::stage("created");
     arena.reserve_all()?;
-    let undo = undo.successor(next)?;
+    let mut undo = undo.successor(next)?;
+    undo.trim_resident_tail(0, UndoDigest::default())?;
     let wal = wal.successor(next)?;
     undo.reserve_resident(retained.len(), history)?;
     wal.reserve(SEED_BYTES)?;
@@ -181,7 +182,18 @@ fn build(
     tests::checkpoint::stage("history");
     state.start_owner = state.last_owner;
     state.start_undo = state.undo;
-    let seed = base(state.layout, &undo, state.start_owner, state.start_undo)?.to_bytes()?;
+    let (count, digest) = undo.resident_prefix()?;
+    let mut verified = UndoDigest::default();
+    undo.visit_prefix(count, &mut |_, payload, _| {
+        verified.extend(payload);
+        Ok(())
+    })?;
+    if count != state.undo || verified != digest {
+        return Err(Invalid("replacement undo mismatch"));
+    }
+    state.undo_digest = digest;
+    let seed =
+        seed_record(state.layout, undo.store(), state.start_owner, count, digest).to_bytes()?;
     wal.sync_through(wal.append(&seed)?)?;
     let prefix = seed_prefix(state.layout, &wal)?;
     #[cfg(test)]

@@ -51,7 +51,7 @@ fn version_chunks_are_charged_before_install_and_copy() {
     };
     let db = after_release(|| ResidentDatabase::open_with_limits(path, limits)).unwrap();
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
-    let manifest = 128 + 32 + 16 + 2 * 32;
+    let manifest = 160 + 32 + 16 + 2 * 32;
     let required = manifest + 3 * Layout::Standard.image_bytes();
     assert!(matches!(db.checkpoint_with_budget(required - 1),
         Err(ResidentError::CopyPressure{required: bytes}) if bytes == required));

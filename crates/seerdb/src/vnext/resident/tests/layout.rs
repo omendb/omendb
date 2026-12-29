@@ -6,7 +6,7 @@ fn full_width_fences_and_rollback_survive_handoff() {
     let path = dir.path();
     let db = ResidentDatabase::create(path).unwrap();
     assert_eq!(db.core.buffer.page_size(), 4096);
-    assert_eq!(db.core.wal.segment().segment_bytes(), 21_196_896);
+    assert_eq!(db.core.wal.segment().segment_bytes(), 21_201_020);
     let large = [3; MAX_INLINE];
     db.commit(&[put(ROWS, b"r", &large)]).unwrap();
     // Every separator needs the final byte. Descending insertion forces
@@ -113,7 +113,7 @@ fn reject_unknown_or_inconsistent_layout_before_repairing_tails() {
     drop(db);
     let map = path.join("resident.base");
     let selected = fs::read(&map).unwrap();
-    assert_eq!(&selected[..4], b"RD10");
+    assert_eq!(&selected[..4], b"RD11");
     let files = [
         path.join("wal/wal-00000000.seg"),
         undo_store::epoch_path(path, 0),
@@ -124,7 +124,7 @@ fn reject_unknown_or_inconsistent_layout_before_repairing_tails() {
         fs::write(file, &bytes).unwrap();
         bytes
     });
-    for marker in [b"RDB9", b"T510"] {
+    for marker in [b"RD10", b"T511"] {
         let mut wrong = selected[..selected.len() - 4].to_vec();
         wrong[..4].copy_from_slice(marker);
         wrong.extend_from_slice(&crc32c::crc32c(&wrong).to_le_bytes());
