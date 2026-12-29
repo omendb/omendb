@@ -62,6 +62,8 @@ impl PageIo for Scratch {
         file.seek(SeekFrom::Start(location.offset()))?;
         let mut frame = [0; SIZE as usize];
         file.read_exact(&mut frame)?;
+        #[cfg(test)]
+        tests::spill::after_io();
         let (meta, bytes) = page_image::decode_image(&frame, self.store, PAGE_BYTES as u32)
             .map_err(io::Error::other)?;
         if meta.key() != key || meta.location() != location || bytes.len() != destination.len() {
@@ -103,7 +105,7 @@ impl PageIo for Scratch {
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&frame)?;
         #[cfg(test)]
-        tests::spill::after_write();
+        tests::spill::after_io();
         state.locations.insert(key, meta.location());
         Ok(())
     }

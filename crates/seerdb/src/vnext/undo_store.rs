@@ -20,8 +20,8 @@ use super::{
 use durable_fs::{SyncClass, fsync_dir_chain, sync_file_all, sync_file_data};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const FRAME_MAGIC: [u8; 4] = *b"OMU1";
 const FRAME_VERSION: u8 = 2;
@@ -86,7 +86,7 @@ pub struct UndoStore {
     fenced: AtomicBool,
     /// Declared last so the file handle closes before the component claim and
     /// the directory ownership are released.
-    _lease: ComponentLease,
+    _lease: Arc<ComponentLease>,
 }
 
 pub(super) fn epoch_path(dir: &std::path::Path, epoch: u32) -> std::path::PathBuf {
@@ -103,15 +103,19 @@ impl UndoStore {
     /// The mandatory header is written and synchronized before this returns.
     /// An existing undo file is never adopted.
     pub fn create(store: &StoreDirectory, sync_class: SyncClass) -> Result<Self, UndoStoreError> {
-        Self::create_epoch(store, sync_class, 0)
+        Self::create_epoch(Arc::new(store.claim(StoreComponent::Undo)?), sync_class, 0)
     }
 
-    pub(super) fn create_epoch(
-        store: &StoreDirectory,
+    // Share one exclusive component claim across distinct epoch files.
+    pub(super) fn successor(&self, epoch: u32) -> Result<Self, UndoStoreError> {
+        Self::create_epoch(self._lease.clone(), self.sync_class, epoch)
+    }
+
+    fn create_epoch(
+        lease: Arc<ComponentLease>,
         sync_class: SyncClass,
         epoch: u32,
     ) -> Result<Self, UndoStoreError> {
-        let lease = store.claim(StoreComponent::Undo)?;
         let incarnation = lease.incarnation();
         let path = epoch_path(lease.directory(), epoch);
         let mut file = OpenOptions::new()
@@ -175,7 +179,7 @@ impl UndoStore {
         limits: Option<UndoLimits>,
         epoch: u32,
     ) -> Result<Self, UndoStoreError> {
-        let lease = store.claim(StoreComponent::Undo)?;
+        let lease = Arc::new(store.claim(StoreComponent::Undo)?);
         let incarnation = lease.incarnation();
         let path = epoch_path(lease.directory(), epoch);
         if !path.is_file() {

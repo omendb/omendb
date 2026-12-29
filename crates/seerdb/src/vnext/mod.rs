@@ -80,8 +80,8 @@ pub use page_map::{PageMap, PageMapEntry, PageMapId, PageMapRef};
 pub use page_store::{PageStoreError, PageStoreOperation, PersistentPageIo};
 pub use recovery::{RecoveredTransaction, RecoveryAssembler, RecoveryError};
 pub use resident::{
-    ResidentDatabase, ResidentError, ResidentLimits, ResidentRange, ResidentRecheck,
-    ResidentSnapshot, ResidentWait, ResidentWrite,
+    ResidentDatabase, ResidentError, ResidentLimits, ResidentRange, ResidentReader,
+    ResidentRecheck, ResidentSnapshot, ResidentWait, ResidentWrite,
 };
 pub use runtime_admission::{
     CheckpointAdmission, CommitAdmission, RuntimeAdmission, RuntimeAdmissionError,

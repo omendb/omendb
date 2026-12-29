@@ -720,6 +720,20 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("rotate-") {
+        let mut db = reopen(path).unwrap();
+        let old = db.reader();
+        update(&db);
+        db.rotate(u64::MAX).unwrap();
+        assert_eq!(point, "rotate-ack");
+        db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
+            .unwrap();
+        assert_eq!(
+            old.lookup(ROWS, b"r").unwrap(),
+            MvccLookup::Found(b"old".to_vec())
+        );
+        exit(42);
+    }
     if point.starts_with("recycle-") {
         after_release(|| ResidentDatabase::recycle(path)).unwrap();
         panic!("recycle did not exit at {point}");

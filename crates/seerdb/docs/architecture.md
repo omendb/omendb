@@ -58,6 +58,20 @@ Frozen heads no longer need undo. For an aborted head, the new undo file
 keeps just its surviving predecessor, if any. This preserves page layout
 even when that predecessor is larger than the aborted value.
 
+An open writer can instead call `rotate(budget)` with exclusive mutable
+access. This pauses writes and refuses an outstanding worker request.
+`reader()` returns an owned, read-only snapshot that can continue scanning
+during rotation and subsequent writes. It pins the old buffer, spill,
+statuses and open file descriptors, not checkpoint slots. Unlinking the
+old files does not free their blocks until the last reader releases them.
+Readers keep the directory locked even after the writer closes. A second
+retirement returns `EpochPressure` while the previous epoch remains pinned.
+A conditional `snapshot()` borrows the writer and cannot cross rotation.
+
+Rotation stages the new map and starts an idle worker before renaming the
+map. A staging failure leaves the writer usable. An error or unwind during
+the switch fences the old writer until reopen.
+
 The new WAL seed binds the installer high-water mark and a digest of the
 remapped history. The segment number advances, so LSNs, commit sequences
 and installer IDs never restart. All checkpoint images are replaced out of
@@ -172,7 +186,7 @@ Admission checks three budgets before each member edits shared pages:
   can relieve `WalPressure`, but a crossing installation stays pinned from
   its first byte. This budget does not reclaim physical segment space.
 
-Before the first installation on each open, the writer asks the filesystem
+Before the first installation on each open or rotation, the writer asks the filesystem
 to reserve the remaining WAL and undo extents without extending either
 file. The WAL budget covers the empty base and 128 full-directory, all-page
 installations with a commit or abort each. Undo allows one before-image per
@@ -181,5 +195,5 @@ from the previous epoch. Recovery checks both file bounds and reserves
 space for a missing final abort before appending it. Reservation failure
 before installation leaves the store readable and the write retryable.
 Unsupported filesystems cannot accept writes. This does not guarantee
-space after a crash or qualify device failures, online recycling or durable
-page eviction.
+space after a crash or qualify device failures, rotation concurrent with
+writes or durable page eviction.

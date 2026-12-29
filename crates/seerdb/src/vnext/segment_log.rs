@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const SEGMENT_PREFIX: &str = "wal-";
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -77,7 +77,7 @@ pub struct SegmentedFileLogDevice {
     state: Mutex<SegmentState>,
     /// Declared last so the file handle closes before the component claim and
     /// the directory ownership are released.
-    _lease: ComponentLease,
+    _lease: Arc<ComponentLease>,
 }
 
 impl SegmentedFileLogDevice {
@@ -86,17 +86,25 @@ impl SegmentedFileLogDevice {
     /// The first segment's mandatory header is written and synchronized before
     /// this returns. An existing WAL directory is never adopted.
     pub fn create(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
-        Self::create_at(store, config, 0)
+        Self::create_at(
+            Arc::new(store.claim(StoreComponent::Wal).map_err(store_io)?),
+            config,
+            0,
+        )
     }
 
-    pub(super) fn create_at(
-        store: &StoreDirectory,
+    // Share one exclusive component claim across distinct epoch files.
+    pub(super) fn successor(&self, epoch: u32) -> io::Result<Self> {
+        Self::create_at(self._lease.clone(), self.config, epoch)
+    }
+
+    fn create_at(
+        lease: Arc<ComponentLease>,
         config: SegmentedLogConfig,
         epoch: u32,
     ) -> io::Result<Self> {
         let segment = u64::from(epoch);
         validate_config(config)?;
-        let lease = store.claim(StoreComponent::Wal).map_err(store_io)?;
         let incarnation = lease.incarnation();
         let directory = lease.wal_directory();
         fs::create_dir_all(&directory).map_err(|source| {
@@ -146,7 +154,7 @@ impl SegmentedFileLogDevice {
         resident: Option<u32>,
     ) -> io::Result<Self> {
         validate_config(config)?;
-        let lease = store.claim(StoreComponent::Wal).map_err(store_io)?;
+        let lease = Arc::new(store.claim(StoreComponent::Wal).map_err(store_io)?);
         let incarnation = lease.incarnation();
         let directory = lease.wal_directory();
         if !directory.is_dir() {

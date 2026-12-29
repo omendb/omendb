@@ -40,7 +40,8 @@ pub(in crate::vnext::resident) fn initialize(
     let mut arena = Arena::create(wal)?;
     let state = Replay::default();
     let build = prepare(wal, &state, &arena, 0, u64::MAX)?;
-    publish(wal, &state, &bytes, bytes.len(), &mut arena, build)?;
+    stage_map(wal, &state, &bytes, bytes.len(), &mut arena, build)?;
+    publish(wal.resident_directory())?;
     Ok((state, bytes.len()))
 }
 
@@ -61,7 +62,8 @@ pub(in crate::vnext::resident) fn checkpoint(
     validate_map(&state)?;
     wal.sync_through(lsn(wal, &bytes)?)?;
     let build = prepare(wal, &state, &arena, 0, budget)?;
-    publish(wal, &state, &bytes, resume, &mut arena, build)?;
+    stage_map(wal, &state, &bytes, resume, &mut arena, build)?;
+    publish(wal.resident_directory())?;
     Ok((state.cut, resume))
 }
 
@@ -116,7 +118,7 @@ fn prepare(
     Ok(file)
 }
 
-fn publish(
+fn stage_map(
     wal: &SegmentedFileLogDevice,
     state: &Replay,
     bytes: &[u8],
@@ -160,12 +162,15 @@ fn publish(
     arena.sync()?;
     out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
     debug_assert_eq!(manifest_bytes(state), out.len() as u64);
-    let dir = wal.resident_directory();
     file.write_all(&out)?;
     file.sync_all()?;
     drop(file);
     #[cfg(test)]
     tests::checkpoint::stage("synced");
+    Ok(())
+}
+
+fn publish(dir: &Path) -> Result<(), ResidentError> {
     fs::rename(dir.join(BUILD), dir.join(NAME))?;
     #[cfg(test)]
     tests::checkpoint::stage("renamed");

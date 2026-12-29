@@ -1,6 +1,5 @@
-//! Offline epoch handoff. The directory lease excludes live snapshots and
-//! keeps both sets of files under one owner even while component claims move.
-//! The selected checkpoint, never the greatest filename, chooses the epoch.
+//! Epoch handoff under exclusive writer ownership. Old readers keep
+//! their own buffer, spill and open undo descriptor, never map slots.
 
 use super::*;
 use crate::vnext::{segment_log::segment_path, store::WAL_DIRECTORY_NAME};
@@ -10,33 +9,120 @@ pub(in crate::vnext::resident) fn recycle(
     budget: u64,
 ) -> Result<CommitSeq, ResidentError> {
     let (wal, undo) = open_epoch(store)?;
-    let current = wal.resident_epoch() as u32;
-    let (mut state, _, mut arena) = recover(&wal, &undo)?;
+    let (mut state, _, arena) = recover(&wal, &undo)?;
     validate_map(&state)?;
     if let Some(abort) = state.seal.take() {
         wal.reserve(Some(OUTCOME))?;
         wal.sync_through(wal.append(&abort.to_bytes()?)?)?;
     }
+    let cut = state.cut;
+    if build(&wal, &undo, state, arena, budget)?.is_some() {
+        select(&wal)?;
+    }
+    Ok(cut)
+}
+
+// An error or unwind during publication must never reopen the old writer.
+// In particular, directory sync failure does not imply the old map won.
+struct Handoff<'a>(Option<&'a RuntimeAdmission>);
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        if let Some(admission) = self.0 {
+            admission.require_recovery();
+        }
+    }
+}
+
+impl ResidentDatabase {
+    /// Start a fresh writable epoch while owned readers keep their old cut.
+    /// The exclusive borrow pauses writes, not existing read-only scans.
+    /// At most one retired epoch may be pinned. A publication failure fences
+    /// the writer; drop all views and reopen to discover the selected map.
+    pub fn rotate(&mut self, budget: u64) -> Result<CommitSeq, ResidentError> {
+        let core = &self.core;
+        core.admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        // A transferred request belongs to the worker even after the
+        // submitting caller goes away. Idle is stable under this borrow.
+        if !matches!(
+            *core.window.lock().map_err(|_| ResidentError::Fenced)?,
+            group::Window::Idle
+        ) {
+            return Err(ResidentError::Busy);
+        }
+        let cut = core.frontier.snapshot();
+        let wal = core.wal.segment();
+        let last_owner = {
+            let writer = core.writer.lock().map_err(|_| ResidentError::Fenced)?;
+            if writer.epoch_limit == MAX_INSTALLS + writer.last_owner {
+                return Ok(cut);
+            }
+            writer.last_owner
+        };
+        if self.retired.upgrade().is_some() {
+            return Err(ResidentError::EpochPressure);
+        }
+        let (state, _, arena) = recover(wal, &core.undo)?;
+        if state.seal.is_some() || state.cut != cut || state.last_owner != last_owner {
+            return Err(Invalid("live epoch disagrees with recovery"));
+        }
+        validate_map(&state)?;
+        let Some(next) = build(wal, &core.undo, state, arena, budget)? else {
+            return Ok(cut);
+        };
+        // Finish every fallible startup step before switching authority.
+        // Only this stack owns the idle successor's dispatch channel.
+        let mut successor = Self::assemble(
+            next.undo,
+            Arc::new(next.wal),
+            (next.state, next.floor),
+            core.limits,
+        )?;
+        successor.retired = Arc::downgrade(core);
+        let mut fence = Handoff(Some(&core.admission));
+        select(wal)?;
+        fence.0 = None;
+        drop(fence);
+        *self = successor;
+        Ok(cut)
+    }
+}
+
+struct Rotation {
+    wal: SegmentedFileLogDevice,
+    undo: UndoStore,
+    state: Replay,
+    floor: usize,
+}
+
+fn build(
+    wal: &SegmentedFileLogDevice,
+    undo: &UndoStore,
+    mut state: Replay,
+    mut arena: Arena,
+    budget: u64,
+) -> Result<Option<Rotation>, ResidentError> {
+    let current = wal.resident_epoch() as u32;
+    let dir = wal.resident_directory();
     // A previous rename may have been interrupted before directory sync.
     // Stabilize the selection before touching any unselected slot or file.
-    durable_fs::fsync_dir(store.directory())?;
+    durable_fs::fsync_dir(dir)?;
     if let Some(previous) = current.checked_sub(1) {
-        discard(store, previous)?;
+        discard(dir, previous)?;
     }
     if state.last_owner == state.start_owner {
-        return Ok(state.cut);
+        return Ok(None);
     }
     let next = current.checked_add(1).ok_or(ResidentError::Limit)?;
-    discard(store, next)?;
-    let retained = state.detach_history(&undo)?;
+    discard(dir, next)?;
+    let retained = state.detach_history(undo)?;
     let history = undo_store::prefix_bytes(&retained)?;
     let successor = WAL_HEADER_BYTES as u64 + SEED_BYTES + history;
-    let build = prepare(&wal, &state, &arena, successor, budget)?;
-    drop(undo);
-    drop(wal);
-
-    let undo = UndoStore::create_epoch(store, CONFIG.sync_class, next)?;
-    let wal = SegmentedFileLogDevice::create_at(store, CONFIG, next)?;
+    let file = prepare(wal, &state, &arena, successor, budget)?;
+    let undo = undo.successor(next)?;
+    let wal = wal.successor(next)?;
     undo.reserve_resident(retained.len(), history)?;
     wal.reserve(Some(SEED_BYTES))?;
     #[cfg(test)]
@@ -57,15 +143,26 @@ pub(in crate::vnext::resident) fn recycle(
     #[cfg(test)]
     tests::checkpoint::stage("segment");
     validate_map(&state)?;
-    publish(&wal, &state, &bytes, bytes.len(), &mut arena, build)?;
-    discard(store, current)?;
-    #[cfg(test)]
-    tests::checkpoint::stage("retired");
-    Ok(state.cut)
+    let floor = bytes.len();
+    stage_map(&wal, &state, &bytes, floor, &mut arena, file)?;
+    Ok(Some(Rotation {
+        wal,
+        undo,
+        state,
+        floor,
+    }))
 }
 
-fn discard(store: &StoreDirectory, epoch: u32) -> Result<(), ResidentError> {
-    let dir = store.directory();
+fn select(old: &SegmentedFileLogDevice) -> Result<(), ResidentError> {
+    let dir = old.resident_directory();
+    publish(dir)?;
+    discard(dir, old.resident_epoch() as u32)?;
+    #[cfg(test)]
+    tests::checkpoint::stage("retired");
+    Ok(())
+}
+
+fn discard(dir: &Path, epoch: u32) -> Result<(), ResidentError> {
     let wal_dir = dir.join(WAL_DIRECTORY_NAME);
     for path in [
         segment_path(&wal_dir, u64::from(epoch)),

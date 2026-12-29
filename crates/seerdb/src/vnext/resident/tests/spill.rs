@@ -6,7 +6,7 @@ thread_local! {
     static PAUSE: std::cell::Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
 }
 
-pub(in crate::vnext::resident) fn after_write() {
+pub(in crate::vnext::resident) fn after_io() {
     if let Some((notify, resume)) = PAUSE.take() {
         notify.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -20,6 +20,66 @@ pub(super) fn paused_trim(
 ) -> usize {
     PAUSE.set(Some((notify, resume)));
     db.trim_cache().unwrap()
+}
+
+#[test]
+fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    let old = db.reader();
+    update(&db);
+    assert!(db.trim_cache().unwrap() > 0);
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let load = std::thread::spawn(move || {
+        PAUSE.set(Some((notify, paused)));
+        old.lookup(ROWS, b"r").unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let Err(ResidentError::CopyPressure { required }) = db.rotate(0) else {
+        panic!("expected copy pressure")
+    };
+    assert_eq!(db.rotate(required).unwrap().get(), 2);
+    assert!(!undo_store::epoch_path(path, 0).exists());
+    assert_eq!(db.rotate(0).unwrap().get(), 2);
+    // Reuse VersionId 1 with different bytes while the old request
+    // still owns a raw page and has not followed its undo link.
+    db.commit(&[put(ROWS, b"r", b"next")]).unwrap();
+    assert_eq!(db.core.undo.durable_version().unwrap().get(), 1);
+    assert!(db.trim_cache().unwrap() > 0);
+    assert_eq!(db.checkpoint().unwrap().get(), 3);
+    assert!(matches!(
+        db.rotate(u64::MAX),
+        Err(ResidentError::EpochPressure)
+    ));
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"next".to_vec())
+    );
+    resume.send(()).unwrap();
+    assert_eq!(load.join().unwrap(), MvccLookup::Found(b"old".to_vec()));
+    assert_eq!(db.rotate(u64::MAX).unwrap().get(), 3);
+    let last = db.reader();
+    drop(db);
+    assert!(matches!(
+        ResidentDatabase::open(path),
+        Err(ResidentError::Store(StoreError::Busy))
+    ));
+    assert_eq!(
+        last.lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"next".to_vec())
+    );
+    drop(last);
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(db.commit(&[put(ROWS, b"r", b"end")]).unwrap().csn.get(), 4);
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        MvccLookup::Found(b"end".to_vec())
+    );
 }
 
 #[test]

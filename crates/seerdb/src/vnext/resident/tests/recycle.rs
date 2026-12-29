@@ -25,6 +25,78 @@ fn assert_files(path: &Path, epoch: u32) {
 }
 
 #[test]
+fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let keys: Vec<_> = (0..96u8).map(|n| [n]).collect();
+    for chunk in keys.chunks(32) {
+        let writes: Vec<_> = chunk.iter().map(|key| put(INDEX, key, key)).collect();
+        db.commit(&writes).unwrap();
+    }
+    let old = db.reader();
+    let mut scan = old.range_batches(INDEX, &[], &[255]).unwrap();
+    let mut rows = scan.next().unwrap().unwrap();
+    assert_eq!(rows.len(), 64);
+    db.commit(&[ResidentWrite {
+        object: INDEX,
+        key: &[80],
+        value: None,
+    }])
+    .unwrap();
+    let gap = db.reader();
+    for n in 5..=2 * MAX_INSTALLS {
+        let pos = db.commit(&[put(INDEX, &[80], &n.to_le_bytes())]).unwrap();
+        assert_eq!(pos.csn.get(), n);
+        if n == MAX_INSTALLS {
+            db.trim_cache().unwrap();
+            assert_eq!(db.rotate(u64::MAX).unwrap().get(), n);
+            assert_files(path, 1);
+        }
+    }
+    db.checkpoint().unwrap();
+    assert!(matches!(
+        db.rotate(u64::MAX),
+        Err(ResidentError::EpochPressure)
+    ));
+    for batch in scan {
+        rows.extend(batch.unwrap());
+    }
+    let expected: Vec<_> = keys
+        .iter()
+        .map(|key| (key.to_vec(), key.to_vec()))
+        .collect();
+    assert_eq!(rows, expected);
+    drop(old);
+    assert_eq!(gap.lookup(INDEX, &[80]).unwrap(), MvccLookup::Deleted);
+    assert!(matches!(
+        db.rotate(u64::MAX),
+        Err(ResidentError::EpochPressure)
+    ));
+    drop(gap);
+    assert_eq!(db.rotate(u64::MAX).unwrap().get(), 2 * MAX_INSTALLS);
+    assert_files(path, 2);
+    let value = (2 * MAX_INSTALLS).to_le_bytes();
+    assert_eq!(
+        db.snapshot().lookup(INDEX, &[80]).unwrap(),
+        MvccLookup::Found(value.to_vec())
+    );
+    assert_eq!(
+        db.commit(&[put(INDEX, &[80], b"again")]).unwrap().csn.get(),
+        2 * MAX_INSTALLS + 1
+    );
+    drop(db);
+    assert_eq!(
+        reopen(path)
+            .unwrap()
+            .snapshot()
+            .lookup(INDEX, &[80])
+            .unwrap(),
+        MvccLookup::Found(b"again".to_vec())
+    );
+}
+
+#[test]
 fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -155,6 +227,38 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         MvccLookup::Found(b"new".to_vec())
     );
+}
+
+#[test]
+fn process_loss_during_rotation_never_needs_a_live_readers_files() {
+    for point in [
+        "rotate-synced",
+        "rotate-renamed",
+        "rotate-retired",
+        "rotate-ack",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        seed(&db);
+        drop(db);
+        crash(path, point);
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        assert_eq!(
+            db.core.wal.segment().resident_epoch(),
+            u64::from(point != "rotate-synced")
+        );
+        check_recovered_pair(&db, 2, false, point == "rotate-ack");
+        let csn = db.commit(&[put(ROWS, b"next", b"ok")]).unwrap().csn;
+        drop(db);
+        let db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().cut(), csn);
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"next").unwrap(),
+            MvccLookup::Found(b"ok".to_vec())
+        );
+    }
 }
 
 #[test]

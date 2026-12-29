@@ -438,7 +438,7 @@ fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
 fn shutdown_drains_accepted_group_after_leader_unwind() {
     let dir = tempfile::tempdir().unwrap();
     drop(ResidentDatabase::create(dir.path()).unwrap());
-    let (db, device, wait, resume) = paused_store(dir.path(), "shutdown");
+    let (mut db, device, wait, resume) = paused_store(dir.path(), "shutdown");
     drop(device);
     let cancel = Arc::new(AtomicBool::new(false));
     let batch = db.prepare(&[put(ROWS, b"first", b"a")], &cancel).unwrap();
@@ -455,6 +455,7 @@ fn shutdown_drains_accepted_group_after_leader_unwind() {
         panic!("caller disconnected");
     });
     assert!(lost.is_err());
+    assert!(matches!(db.rotate(u64::MAX), Err(ResidentError::Busy)));
     assert_eq!(db.snapshot().cut().get(), 0);
     let core = Arc::downgrade(&db.core);
     let close = std::thread::spawn(move || drop(db));

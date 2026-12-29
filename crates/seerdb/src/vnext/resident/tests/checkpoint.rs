@@ -3,10 +3,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 thread_local! {
+    static INTERRUPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static PAUSE: std::cell::Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { std::cell::Cell::new(None) };
 }
 
 pub(in crate::vnext::resident) fn stage(name: &str) {
+    if INTERRUPT.get() == Some(name) {
+        INTERRUPT.set(None);
+        panic!("interrupted checkpoint at {name}");
+    }
     if name == "captured"
         && let Some((notify, resume)) = PAUSE.take()
     {
@@ -17,9 +22,52 @@ pub(in crate::vnext::resident) fn stage(name: &str) {
         point
             .strip_prefix("checkpoint-")
             .or_else(|| point.strip_prefix("recycle-"))
+            .or_else(|| point.strip_prefix("rotate-"))
             == Some(name)
     }) {
         exit(42);
+    }
+}
+
+#[test]
+fn interrupted_rotation_never_reopens_a_superseded_writer() {
+    for point in ["segment", "images-synced", "renamed", "retired"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut db = ResidentDatabase::create(path).unwrap();
+        seed(&db);
+        let old = db.reader();
+        update(&db);
+        INTERRUPT.set(Some(point));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.rotate(u64::MAX))).is_err()
+        );
+        let retry = [put(ROWS, b"s", b"value")];
+        let retryable = matches!(point, "segment" | "images-synced");
+        if retryable {
+            // The publication attempt has not started. No selector could
+            // name the abandoned candidate, so the old writer is usable.
+            assert_eq!(db.commit(&retry).unwrap().csn.get(), 3);
+            assert_eq!(db.rotate(u64::MAX).unwrap().get(), 3);
+            assert_eq!(
+                old.lookup(ROWS, b"r").unwrap(),
+                MvccLookup::Found(b"old".to_vec())
+            );
+        } else {
+            assert!(matches!(db.commit(&retry), Err(ResidentError::Fenced)));
+            assert!(matches!(db.checkpoint(), Err(ResidentError::Fenced)));
+            assert!(matches!(db.rotate(u64::MAX), Err(ResidentError::Fenced)));
+        }
+        drop(old);
+        drop(db);
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        assert_eq!(db.core.wal.segment().resident_epoch(), 1);
+        let cut = if retryable { 3 } else { 2 };
+        assert_eq!(db.snapshot().cut().get(), cut);
+        assert_eq!(db.commit(&retry).unwrap().csn.get(), cut + 1);
+        drop(db);
+        assert_eq!(reopen(path).unwrap().snapshot().cut().get(), cut + 1);
     }
 }
 

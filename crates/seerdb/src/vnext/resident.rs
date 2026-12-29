@@ -14,6 +14,7 @@ mod tests;
 
 use super::*;
 use durable_fs::SyncClass;
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -80,6 +81,8 @@ pub enum ResidentError {
     WalPressure,
     #[error("resident checkpoint needs {required} copy bytes")]
     CopyPressure { required: u64 },
+    #[error("a reader still pins the retired epoch")]
+    EpochPressure,
     #[error("resident preparation or installation is busy")]
     Busy,
     #[error("resident store requires reopen")]
@@ -219,6 +222,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 pub struct ResidentDatabase {
     worker: group::Worker,
     checkpoint: Mutex<()>,
+    retired: Weak<Core>,
     core: Arc<Core>,
 }
 
@@ -378,6 +382,7 @@ impl ResidentDatabase {
         Ok(Self {
             worker,
             checkpoint: Mutex::new(()),
+            retired: Weak::new(),
             core,
         })
     }
@@ -537,36 +542,62 @@ impl ResidentDatabase {
     }
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
+        ResidentSnapshot {
+            db: self,
+            view: ResidentReader::new(Cow::Borrowed(&self.core)),
+        }
+    }
+
+    /// Pin a read-only cut independently of the writer handle. This keeps
+    /// the directory locked even if the writer is dropped.
+    pub fn reader(&self) -> ResidentReader<'static> {
+        ResidentReader::new(Cow::Owned(self.core.clone()))
+    }
+}
+
+impl<'a> ResidentReader<'a> {
+    fn new(core: Cow<'a, Arc<Core>>) -> Self {
         // Sampling before registration could race an installer that
         // already sees a newer cut and bypasses this reader's version.
-        let mut leases = self.core.leases.lock().unwrap_or_else(|e| e.into_inner());
-        let cut = self.core.frontier.snapshot();
-        let slot = &mut leases[(cut.get() - self.core.open_cut.get()) as usize];
+        let mut leases = core.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = core.frontier.snapshot();
+        let slot = &mut leases[(cut.get() - core.open_cut.get()) as usize];
         let lease = slot.upgrade().unwrap_or_else(|| {
             let lease = Arc::new(cut);
             *slot = Arc::downgrade(&lease);
             lease
         });
-        ResidentSnapshot {
-            db: self,
+        drop(leases);
+        Self {
+            core,
             observed: AtomicU32::new(0),
             lease,
         }
     }
 }
 
-/// Retains the originating store and one contiguous visibility cut.
-pub struct ResidentSnapshot<'a> {
-    db: &'a ResidentDatabase,
+/// A read-only cut. Owned readers pin their epoch across writer rotation;
+/// a conditional snapshot borrows its writer and cannot cross that boundary.
+pub struct ResidentReader<'a> {
+    core: Cow<'a, Arc<Core>>,
     observed: AtomicU32,
     lease: Arc<CommitSeq>,
 }
 
-impl ResidentSnapshot<'_> {
-    pub fn cut(&self) -> CommitSeq {
-        *self.lease
-    }
+/// A snapshot that can also submit a conditional write to its own epoch.
+pub struct ResidentSnapshot<'a> {
+    db: &'a ResidentDatabase,
+    view: ResidentReader<'a>,
+}
 
+impl<'a> std::ops::Deref for ResidentSnapshot<'a> {
+    type Target = ResidentReader<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+impl ResidentSnapshot<'_> {
     /// Commit blind writes conditional on this view's reads. Every point,
     /// absence, range and creation check observes the whole object, so a
     /// disjoint key in that object can also cause SerializationFailure.
@@ -575,21 +606,26 @@ impl ResidentSnapshot<'_> {
         let mut prepared = self.db.prepare(writes, &AtomicBool::new(false))?;
         prepared.reads = Some(ReadSet {
             cut: self.cut(),
-            objects: self.observed.into_inner(),
+            objects: self.view.observed.into_inner(),
         });
         self.db.submit(prepared, None)
     }
+}
+
+impl ResidentReader<'_> {
+    pub fn cut(&self) -> CommitSeq {
+        *self.lease
+    }
 
     fn object(&self, id: StorageObjectId) -> Result<Option<&Object>, ResidentError> {
-        self.db
-            .core
+        self.core
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
         let index = slot(id)?;
         // Register before directory lookup, including an absent object.
         self.observed.fetch_or(1 << index, Ordering::Relaxed);
-        let Some(obj) = self.db.core.objects[index].get() else {
+        let Some(obj) = self.core.objects[index].get() else {
             return Ok(None);
         };
         Ok(self.creation(obj)?.map(|_| obj))
@@ -601,7 +637,7 @@ impl ResidentSnapshot<'_> {
             return Ok((word != 0 && word <= self.cut().get()).then_some(CommitSeq::new(word)));
         }
         let owner = TxnId::new(word & !PENDING);
-        match self.db.core.statuses.status(owner)? {
+        match self.core.statuses.status(owner)? {
             Some(TransactionStatus::Committed(csn)) if csn <= self.cut() => Ok(Some(csn)),
             Some(_) => Ok(None),
             None => Err(ResidentError::Invalid("missing object owner")),
@@ -609,15 +645,11 @@ impl ResidentSnapshot<'_> {
     }
 
     fn protect(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ResidentError> {
-        self.db
-            .core
-            .copies
-            .read()
-            .map_err(|_| ResidentError::Fenced)
+        self.core.copies.read().map_err(|_| ResidentError::Fenced)
     }
 
     fn reader(&self) -> OrderedMvccReader<'_> {
-        let core = &self.db.core;
+        let core = &self.core;
         OrderedMvccReader::new(&core.admission, &core.statuses, &core.undo)
     }
 
@@ -633,7 +665,7 @@ impl ResidentSnapshot<'_> {
         };
         Ok(self
             .reader()
-            .lookup(tree, &self.db.core.buffer, key, None, self.cut())?)
+            .lookup(tree, &self.core.buffer, key, None, self.cut())?)
     }
 
     pub fn range(
@@ -672,7 +704,7 @@ impl ResidentSnapshot<'_> {
 
 /// Snapshot-bound range. Exhaustion and errors both terminate iteration.
 pub struct ResidentRange<'a> {
-    view: &'a ResidentSnapshot<'a>,
+    view: &'a ResidentReader<'a>,
     source: Option<(&'a BTreeObject, OrderedMvccRangeCursor)>,
 }
 
@@ -682,7 +714,7 @@ impl Iterator for ResidentRange<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let (tree, mut cursor) = self.source.take()?;
         let batch = self.view.protect().and_then(|_copies| {
-            Ok(cursor.next_batch(&self.view.reader(), tree, &self.view.db.core.buffer, 64)?)
+            Ok(cursor.next_batch(&self.view.reader(), tree, &self.view.core.buffer, 64)?)
         });
         if let Ok(rows) = &batch {
             if rows.is_empty() {
