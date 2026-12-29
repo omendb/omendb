@@ -6,6 +6,8 @@
 
 mod group;
 pub(super) mod overflow;
+mod pressure;
+pub use pressure::{ResidentEpochUsage, ResidentPressure, ResidentReaders, ResidentWriterUsage};
 mod redo;
 mod spill;
 mod wait;

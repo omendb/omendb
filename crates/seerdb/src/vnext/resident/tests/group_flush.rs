@@ -492,6 +492,9 @@ fn maintenance_never_resubmits_after_an_ambiguous_flush() {
     });
     assert!(result.is_err());
     assert_eq!(device.frames.load(Ordering::Relaxed), 2);
+    let pressure = db.pressure();
+    assert!(pressure.fenced);
+    assert!(pressure.pinned_wal_bytes.unwrap() > 0);
     assert!(matches!(
         db.commit_with_maintenance(&[put(ROWS, b"again", b"v")], u64::MAX),
         Err(ResidentError::Fenced)

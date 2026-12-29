@@ -5,6 +5,136 @@ fn selected(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn pressure_tracks_shared_reader_cuts_without_keeping_an_epoch_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, b"r", b"first")]).unwrap();
+    drop(db);
+    let mut db = reopen(path).unwrap();
+    // The lease array is relative to this open, not to CSN zero.
+    let first = db.reader();
+    let same = db.reader();
+    db.commit(&[put(ROWS, b"r", &[8; 8192])]).unwrap();
+    let second = db.reader();
+    let snapshot = db.snapshot();
+    let before = db.pressure();
+    assert_eq!(
+        before.current.readers.unwrap(),
+        ResidentReaders {
+            handles: 4,
+            distinct_cuts: 2,
+            oldest: Some(first.cut())
+        }
+    );
+    drop(snapshot);
+    drop(same);
+    assert_eq!(before.current.allocated_pages, Some(4));
+    assert_eq!(before.current.durable_undo_records, 1);
+    let undo = undo_store::epoch_path(path, 0);
+    assert_eq!(
+        before.current.undo_bytes,
+        Some(fs::metadata(&undo).unwrap().len())
+    );
+    assert_eq!(
+        before.current.wal_bytes,
+        Some(
+            fs::metadata(path.join("wal/wal-00000000.seg"))
+                .unwrap()
+                .len()
+        )
+    );
+    let writer = before.writer.unwrap();
+    assert_eq!(writer.remaining_installations, MAX_INSTALLS - 2);
+    assert_eq!(writer.cleanup_pages, 4);
+    assert!(writer.checkpoint_reserved);
+    assert!(before.pinned_wal_bytes.unwrap() > 0);
+    assert!(before.retired.is_none());
+    assert_eq!(db.trim_cache().unwrap(), 4);
+    db.checkpoint().unwrap();
+    let clean = db.pressure();
+    assert_eq!(
+        clean.current.allocated_pages,
+        before.current.allocated_pages
+    );
+    assert_eq!(clean.current.wal_bytes, before.current.wal_bytes);
+    assert_eq!(clean.pinned_wal_bytes, Some(0));
+    assert!(!clean.writer.unwrap().checkpoint_reserved);
+
+    db.rotate(u64::MAX).unwrap();
+    assert!(!undo.exists());
+    db.commit(&[put(ROWS, b"r", b"last")]).unwrap();
+    assert!(matches!(
+        db.rotate(u64::MAX),
+        Err(ResidentError::EpochPressure)
+    ));
+    let blocked = db.pressure();
+    let retired = blocked.retired.unwrap();
+    assert_eq!((retired.epoch, blocked.current.epoch), (0, 1));
+    assert_eq!(retired.wal_bytes, before.current.wal_bytes);
+    assert_eq!(retired.undo_bytes, before.current.undo_bytes);
+    assert_eq!(
+        retired.readers.unwrap(),
+        ResidentReaders {
+            handles: 2,
+            distinct_cuts: 2,
+            oldest: Some(first.cut())
+        }
+    );
+    assert_eq!(blocked.current.readers.unwrap().oldest, None);
+    drop(first);
+    assert_eq!(
+        db.pressure().retired.unwrap().readers.unwrap().oldest,
+        Some(second.cut())
+    );
+    drop(second);
+    assert!(db.pressure().retired.is_none());
+    db.rotate(u64::MAX).unwrap();
+    assert_eq!(db.pressure().current.epoch, 2);
+    assert_eq!(blocked.retired.unwrap().readers.unwrap().handles, 2);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.pressure().writer.unwrap().remaining_installations,
+        MAX_INSTALLS
+    );
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"last".to_vec())
+    );
+}
+
+#[test]
+fn inspection_skips_contended_components_without_consuming_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    let before = db.pressure();
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let _window = db.core.window.lock().unwrap();
+        let _leases = db.core.leases.lock().unwrap();
+        let _parked = db.core.waits.parked.lock().unwrap();
+        let handle = &db;
+        scope.spawn(move || send.send(handle.pressure()).unwrap());
+        let pressure = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(pressure.writer.is_none());
+        assert!(pressure.current.readers.is_none());
+        assert!(pressure.parked_waiters.is_none());
+        assert_eq!(pressure.pinned_wal_bytes, before.pinned_wal_bytes);
+        assert_eq!(pressure.preparations, 0);
+        assert!(!pressure.fenced);
+    });
+    assert!(db.pressure().writer.unwrap().checkpoint_reserved);
+    checkpoint::DENY_EXTENTS.set(true);
+    db.checkpoint().unwrap();
+    checkpoint::DENY_EXTENTS.set(false);
+    assert_eq!(db.pressure().pinned_wal_bytes, Some(0));
+}
+
+#[test]
 fn hot_overflow_reuses_pages_under_one_lease_and_stops_at_the_second_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -49,6 +179,15 @@ fn hot_overflow_reuses_pages_under_one_lease_and_stops_at_the_second_retirement(
         Err(ResidentError::EpochPressure)
     ));
     assert_eq!(db.snapshot().cut().get(), 57);
+    let pressure = db.pressure();
+    assert_eq!(
+        pressure.retired.unwrap().readers.unwrap().oldest,
+        Some(old.cut())
+    );
+    assert_eq!(
+        pressure.current.allocated_pages,
+        Some(pressure.page_limit - 18)
+    );
     assert_eq!(selected(path), selected_one);
     assert_eq!(
         old.lookup(ROWS, b"r").unwrap(),

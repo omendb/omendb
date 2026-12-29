@@ -293,6 +293,15 @@ impl SegmentedFileLogDevice {
             .state
             .lock()
             .map_err(|_| io::Error::other("WAL state poisoned"))?;
+        self.checked_resident_end(&state)
+    }
+
+    pub(super) fn try_resident_end(&self) -> Option<u64> {
+        let state = self.state.try_lock().ok()?;
+        self.checked_resident_end(&state).ok()
+    }
+
+    fn checked_resident_end(&self, state: &SegmentState) -> io::Result<u64> {
         if state.segment != self.first_segment || state.offset > self.config.segment_bytes {
             return Err(corrupt("unexpected resident segment rotation"));
         }

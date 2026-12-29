@@ -105,6 +105,14 @@ fn independent_follower_refusals_preserve_leader_completion() {
         assert_eq!(db.checkpoint().unwrap(), old.cut());
         let writes = [put(INDEX, b"x", b"one"), put(INDEX, b"y", b"two")];
         let follower = submit(&writes);
+        let pressure = db.pressure();
+        assert!(pressure.writer.is_none());
+        assert_eq!(pressure.preparations, pressure.preparation_limit);
+        assert_eq!(pressure.current.visible, old.cut());
+        assert_eq!(pressure.current.durable_undo_records, 1);
+        assert_eq!(pressure.current.wal_bytes, Some(end(&db)));
+        assert_eq!(pressure.pinned_wal_bytes, Some(pair - redo::OUTCOME));
+        assert_eq!(pressure.limits.pinned_wal_bytes, limits.pinned_wal_bytes);
         resume.send(()).unwrap();
         let error = follower.recv_timeout(TIMEOUT).unwrap().unwrap_err();
         assert!(
@@ -121,6 +129,9 @@ fn independent_follower_refusals_preserve_leader_completion() {
         assert_eq!(db.core.statuses.status(TxnId::new(3)).unwrap(), None);
         assert!(db.core.objects[1].get().is_none());
         assert_eq!(end(&db), before + pair);
+        let synced = db.pressure();
+        assert_eq!(synced.pinned_wal_bytes, Some(pair));
+        assert_eq!(synced.current.visible, old.cut());
         assert_eq!(db.trim_cache().unwrap(), 1);
         resume.send(()).unwrap();
         assert_eq!(leader.recv_timeout(TIMEOUT).unwrap().unwrap().csn.get(), 2);
@@ -240,6 +251,8 @@ fn replay_debt_survives_reopen_and_failed_checkpoint() {
     let db = ResidentDatabase::create_with_limits(dir.path(), limits).unwrap();
     seed(&db);
     let pinned = end(&db);
+    let debt = db.pressure().pinned_wal_bytes.unwrap();
+    assert!(debt > 0);
     drop(db);
     let db = after_release(|| ResidentDatabase::open_with_limits(dir.path(), limits)).unwrap();
     let writes = [put(ROWS, b"r", b"new"), put(INDEX, b"new", b"r")];
@@ -260,6 +273,7 @@ fn replay_debt_survives_reopen_and_failed_checkpoint() {
         Err(ResidentError::WalPressure)
     ));
     assert_eq!(end(&db), pinned);
+    assert_eq!(db.pressure().pinned_wal_bytes, Some(debt));
     assert_eq!(db.core.undo.durable_version(), None);
     // The smaller grant still fits without advancing the checkpoint.
     assert_eq!(

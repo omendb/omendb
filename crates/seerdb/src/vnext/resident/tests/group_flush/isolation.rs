@@ -2,7 +2,7 @@ use super::*;
 
 fn parked(db: &ResidentDatabase, count: usize) {
     let deadline = Instant::now() + TIMEOUT;
-    while *db.core.waits.parked.lock().unwrap() != count {
+    while db.pressure().parked_waiters != Some(count) {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }

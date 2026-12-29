@@ -178,7 +178,14 @@ impl Core {
         // the reserve if this checkpoint covers the entire admitted prefix.
         // Holding the writer grant across the name transfer ensures a new
         // installer cannot race it and must rearm before editing pages.
-        match self.writer.try_lock() {
+        // An inspection must not masquerade as an installer and force
+        // a fresh allocation. Exclude just the diagnostic sample during
+        // the probe; never wait for the writer or hold the window over I/O.
+        let probe = {
+            let _window = self.window.lock().map_err(|_| ResidentError::Fenced)?;
+            self.writer.try_lock()
+        };
+        match probe {
             Ok(mut writer) => {
                 if writer.checkpoint_reserve.is_none() {
                     // Reopened, with no installation since the last cut.

@@ -520,6 +520,11 @@ impl UndoStore {
         Ok((through, boundary(&state.index).digest))
     }
 
+    pub(super) fn try_end(&self) -> Option<u64> {
+        let state = self.state.try_lock().ok()?;
+        Some(boundary(&state.index).end)
+    }
+
     /// Highest undo version confirmed durable by this open handle.
     #[must_use]
     pub fn durable_version(&self) -> Option<VersionId> {

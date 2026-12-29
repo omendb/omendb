@@ -278,6 +278,17 @@ Admission checks three budgets before each member edits shared pages:
   can relieve `WalPressure`, but a crossing installation stays pinned from
   its first byte. This budget does not reclaim physical segment space.
 
+`pressure()` samples the admission limits and current usage without joining the
+worker queue. It reports logical page allocations (including cold pages),
+WAL and undo lengths, preparation and waiter counts, and the oldest
+reader cut and handle count for each retained epoch. The retired epoch
+explains `EpochPressure`; its WAL is not current replay debt. File lengths
+include headers but do not measure reserved capacity or filesystem blocks.
+The report holds no leases. Samples are independent, and busy components
+return `None` rather than delaying inspection. A writer sample also shows
+remaining installation slots, the cleanup worklist and whether the spare
+checkpoint manifest is available. None of these observations grants a write.
+
 Before the first installation on each open or rotation, the writer reserves
 future WAL and undo growth without extending either file. Each remaining
 installation gets a full directory and an outcome, including abort. Each

@@ -322,6 +322,11 @@ impl BufferPool {
         effects.saturating_mul(self.resident_level_limit() + 1)
     }
 
+    // The spill directory counts logical allocations, including cold pages.
+    pub(super) fn try_allocated_pages(&self) -> Option<usize> {
+        Some(self.backing.spill()?.pages.try_lock().ok()?.len())
+    }
+
     pub(super) fn resident_free_pages(&self) -> Result<usize, BufferError> {
         let free = if let Some(spill) = self.backing.spill() {
             self.frames.len()
