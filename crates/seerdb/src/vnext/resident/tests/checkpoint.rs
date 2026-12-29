@@ -168,6 +168,109 @@ fn interrupted_reserve_transfer_never_selects_scratch_or_loses_the_suffix() {
 }
 
 #[test]
+fn shared_handoff_excludes_dispatch_without_stopping_existing_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap().into_shared();
+    let writes = [put(ROWS, b"r", b"old")];
+    for _ in 0..MAX_INSTALLS {
+        db.commit(&writes).unwrap();
+    }
+    let old = db.snapshot().unwrap();
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let handle = &db;
+        let writer = scope.spawn(move || {
+            PAUSE.set(Some(Pause {
+                at: "segment",
+                notify,
+                resume: paused,
+            }));
+            handle.commit_with_maintenance(&[put(ROWS, b"r", b"new")], u64::MAX)
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(db.commit(&writes), Err(ResidentError::Busy)));
+        assert!(matches!(
+            db.commit_with_maintenance(&writes, u64::MAX),
+            Err(ResidentError::Busy)
+        ));
+        assert!(matches!(db.snapshot(), Err(ResidentError::Busy)));
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+        resume.send(()).unwrap();
+        assert_eq!(writer.join().unwrap().unwrap().csn.get(), MAX_INSTALLS + 1);
+    });
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    assert!(matches!(
+        old.commit(&writes),
+        Err(ResidentError::SerializationFailure)
+    ));
+    assert!(db.current().unwrap().pressure().retired.is_none());
+    let fresh = db.snapshot().unwrap();
+    assert_eq!(fresh.lookup(ROWS, b"r").unwrap(), Some(b"new".to_vec()));
+    assert_eq!(
+        fresh.commit(&[put(INDEX, b"i", b"r")]).unwrap().csn.get(),
+        MAX_INSTALLS + 2
+    );
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS + 2);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
+    );
+}
+
+#[test]
+fn shared_gate_fences_unwinding_maintenance_before_and_after_selection() {
+    for point in ["segment", "renamed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap().into_shared();
+        let writes = [put(ROWS, b"r", b"old")];
+        for _ in 0..MAX_INSTALLS {
+            db.commit(&writes).unwrap();
+        }
+        let guard = db.current().unwrap();
+        assert!(matches!(
+            db.commit_with_maintenance(&writes, u64::MAX),
+            Err(ResidentError::Busy)
+        ));
+        drop(guard);
+        INTERRUPT.set(Some(point));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                db.commit_with_maintenance(&[put(ROWS, b"r", b"never")], u64::MAX)
+            }))
+            .is_err()
+        );
+        assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
+        assert!(matches!(
+            db.commit_with_maintenance(&writes, u64::MAX),
+            Err(ResidentError::Fenced)
+        ));
+        drop(db);
+        let db = reopen(path).unwrap().into_shared();
+        assert_eq!(
+            db.reader().unwrap().lookup(ROWS, b"r").unwrap(),
+            Some(b"old".to_vec())
+        );
+        assert_eq!(
+            db.commit_with_maintenance(&writes, u64::MAX)
+                .unwrap()
+                .csn
+                .get(),
+            MAX_INSTALLS + 1
+        );
+        drop(db);
+        assert_eq!(
+            reopen(path).unwrap().snapshot().cut().get(),
+            MAX_INSTALLS + 1
+        );
+    }
+}
+
+#[test]
 fn interrupted_rotation_never_reopens_a_superseded_writer() {
     for point in ["segment", "images-synced", "renamed", "retired"] {
         let dir = tempfile::tempdir().unwrap();

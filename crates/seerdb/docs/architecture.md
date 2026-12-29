@@ -101,7 +101,7 @@ statuses and open file descriptors, not checkpoint slots. Unlinking the
 old files does not free their blocks until the last reader releases them.
 Readers keep the directory locked even after the writer closes. A second
 retirement returns `EpochPressure` while the previous epoch remains pinned.
-A conditional `snapshot()` borrows the writer and cannot cross rotation.
+A direct `ResidentDatabase::snapshot()` borrows the writer and cannot cross rotation.
 
 Rotation stages the new map and starts an idle worker before renaming the
 map. A staging failure leaves the writer usable. An error or unwind during
@@ -138,14 +138,28 @@ plus the new WAL and undo files, including headers. Both return
 the per-attempt limit. A refusal leaves the selected map and replay floor
 unchanged. Recovery can still seal an interrupted installation.
 
-For blind writes, `commit_with_maintenance(writes, budget)` takes exclusive
-mutable access and can perform one maintenance operation before dispatch.
+For blind writes, `commit_with_maintenance(writes, budget)` can perform
+one maintenance operation before dispatch.
 It checkpoints for pinned WAL debt alone. If installation slots or page
 grants run out, it rotates instead, which also clears replay debt. It
 checks the batch against the repacked directory and free pages before
 copying the successor. The worker rechecks admission and owns the only
 write attempt. Maintenance can persist even when the write fails; the
 copy budget does not cover the write's own reservations.
+
+On a direct handle this requires mutable access. `into_shared()` transfers
+the same database and worker to a `SharedResidentDatabase`. Shared callers
+can request maintenance through `&self`. A nonblocking gate excludes new
+requests through dispatch, not through the WAL sync or reply. Contention
+returns `Busy`. An ordinary commit can join an accepted leader. A shared
+`current()` guard permits epoch-local operations such as rechecks and
+checkpoints; release it before requesting maintenance. An unwind with the
+exclusive gate held fences the shared handle until reopen.
+
+Shared `reader()` and `snapshot()` views pin their original epoch without
+holding the gate. After rotation the view stays readable, but a conditional
+commit returns `SerializationFailure` before preparation, even when the
+visible cut did not change. The successor has its own certification history.
 
 Ordinary commits do not run maintenance. `RotationRequired` means rotation
 may help, not that the batch will fit. `BatchTooLarge` means the batch's

@@ -309,11 +309,14 @@ fn checkpoint_only_for_releasable_debt_and_rotation_wins_combined_pressure() {
 fn successor_rearm_failure_keeps_the_new_epoch_without_the_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let mut db = ResidentDatabase::create(path).unwrap();
+    let db = ResidentDatabase::create(path).unwrap();
     for _ in 0..MAX_INSTALLS {
         db.commit(&[put(ROWS, b"r", b"before")]).unwrap();
     }
     db.checkpoint().unwrap();
+    let db = db.into_shared();
+    let old = db.snapshot().unwrap();
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"before".to_vec()));
     // Consume the standing grant and block its replacement. Rotation
     // publishes, then the successor's first worker admission must refuse.
     let spare = path.join("resident.reserve");
@@ -323,10 +326,18 @@ fn successor_rearm_failure_keeps_the_new_epoch_without_the_write() {
         db.commit_with_maintenance(&write, u64::MAX),
         Err(ResidentError::Io(_))
     ));
-    assert_eq!(db.core.wal.segment().resident_epoch(), 1);
-    assert_eq!(db.core.writer.lock().unwrap().last_owner, MAX_INSTALLS);
+    assert_eq!(db.current().unwrap().pressure().current.epoch, 1);
+    assert_eq!(db.reader().unwrap().cut(), old.cut());
+    assert!(matches!(
+        old.commit(&write),
+        Err(ResidentError::SerializationFailure)
+    ));
     assert_eq!(
-        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        db.current().unwrap().core.writer.lock().unwrap().last_owner,
+        MAX_INSTALLS
+    );
+    assert_eq!(
+        db.reader().unwrap().lookup(ROWS, b"r").unwrap(),
         Some(b"before".to_vec())
     );
     fs::remove_dir(spare).unwrap();

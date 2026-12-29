@@ -476,11 +476,48 @@ fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
 }
 
 #[test]
+fn shared_maintenance_releases_the_gate_before_group_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(ResidentDatabase::create(dir.path()).unwrap());
+    let (db, device, wait, resume) = paused_store(dir.path(), "shared");
+    let db = db.into_shared();
+    let view = db.snapshot().unwrap();
+    assert_eq!(view.lookup(INDEX, b"i").unwrap(), None);
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| db.commit_with_maintenance(&[put(ROWS, b"r", b"v")], 0));
+        assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+        assert_eq!(db.reader().unwrap().cut().get(), 0);
+        assert!(matches!(
+            db.commit_with_maintenance(&[put(ROWS, b"s", b"no")], u64::MAX),
+            Err(ResidentError::Busy)
+        ));
+        let follower = scope.spawn(move || view.commit(&[put(INDEX, b"i", b"r")]));
+        wait_for_join(&db.current().unwrap());
+        resume.send(()).unwrap();
+        assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4);
+        assert_eq!(db.reader().unwrap().cut().get(), 0);
+        resume.send(()).unwrap();
+        assert_eq!(leader.join().unwrap().unwrap().csn.get(), 1);
+        assert_eq!(follower.join().unwrap().unwrap().csn.get(), 2);
+    });
+    assert_eq!(device.syncs.load(Ordering::Relaxed), 1);
+    drop(device);
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(INDEX, b"i").unwrap(),
+        Some(b"r".to_vec())
+    );
+    assert_eq!(db.snapshot().lookup(ROWS, b"s").unwrap(), None);
+}
+
+#[test]
 fn maintenance_never_resubmits_after_an_ambiguous_flush() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     drop(ResidentDatabase::create(path).unwrap());
-    let (mut db, device, wait, resume) = paused_store(path, "error");
+    let (db, device, wait, resume) = paused_store(path, "error");
+    let db = db.into_shared();
     let result = std::thread::scope(|scope| {
         let writer =
             scope.spawn(|| db.commit_with_maintenance(&[put(ROWS, b"once", b"v")], u64::MAX));
@@ -492,7 +529,7 @@ fn maintenance_never_resubmits_after_an_ambiguous_flush() {
     });
     assert!(result.is_err());
     assert_eq!(device.frames.load(Ordering::Relaxed), 2);
-    let pressure = db.pressure();
+    let pressure = db.current().unwrap().pressure();
     assert!(pressure.fenced);
     assert!(pressure.pinned_wal_bytes.unwrap() > 0);
     assert!(matches!(

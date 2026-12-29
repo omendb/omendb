@@ -9,6 +9,8 @@ pub(super) mod overflow;
 mod pressure;
 pub use pressure::{ResidentEpochUsage, ResidentPressure, ResidentReaders, ResidentWriterUsage};
 mod redo;
+mod shared;
+pub use shared::SharedResidentDatabase;
 mod spill;
 mod wait;
 pub use wait::{ResidentRecheck, ResidentWait};
@@ -640,7 +642,7 @@ impl ResidentDatabase {
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
         ResidentSnapshot {
-            db: self,
+            db: SnapshotTarget::Direct(self),
             view: ResidentReader::new(Cow::Borrowed(&self.core)),
         }
     }
@@ -673,17 +675,21 @@ impl<'a> ResidentReader<'a> {
     }
 }
 
-/// A read-only cut. Owned readers pin their epoch across writer rotation;
-/// a conditional snapshot borrows its writer and cannot cross that boundary.
+/// A read-only cut. Owned views pin their epoch across writer rotation.
 pub struct ResidentReader<'a> {
     core: Cow<'a, Arc<Core>>,
     observed: AtomicU32,
     lease: Arc<CommitSeq>,
 }
 
+enum SnapshotTarget<'a> {
+    Direct(&'a ResidentDatabase),
+    Shared(&'a SharedResidentDatabase),
+}
+
 /// A snapshot that can also submit a conditional write to its own epoch.
 pub struct ResidentSnapshot<'a> {
-    db: &'a ResidentDatabase,
+    db: SnapshotTarget<'a>,
     view: ResidentReader<'a>,
 }
 
@@ -700,12 +706,25 @@ impl ResidentSnapshot<'_> {
     /// disjoint key in that object can also cause SerializationFailure.
     /// Retry with a fresh snapshot and new reads, not just the writes.
     pub fn commit(self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
-        let mut prepared = self.db.prepare(writes, &AtomicBool::new(false))?;
-        prepared.reads = Some(ReadSet {
+        let reads = ReadSet {
             cut: self.cut(),
             objects: self.view.observed.into_inner(),
-        });
-        self.db.submit(prepared, None)
+        };
+        let dispatch = |db: &ResidentDatabase| {
+            // Rotation resets per-object certification evidence. Equal
+            // CSNs across the handoff cannot validate a retired read.
+            if !Arc::ptr_eq(&db.core, &self.view.core) {
+                return Err(ResidentError::SerializationFailure);
+            }
+            let mut prepared = db.prepare(writes, &AtomicBool::new(false))?;
+            prepared.reads = Some(reads);
+            db.dispatch(prepared, None)
+        };
+        let reply = match self.db {
+            SnapshotTarget::Direct(db) => dispatch(db)?,
+            SnapshotTarget::Shared(shared) => dispatch(&*shared.current()?)?,
+        };
+        group::complete(reply)
     }
 }
 

@@ -7,6 +7,10 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 type Reply = Result<CommitPosition, ResidentError>;
 
+pub(super) fn complete(reply: Receiver<Reply>) -> Reply {
+    reply.recv().unwrap_or(Err(ResidentError::Fenced))
+}
+
 pub(super) enum Window {
     Idle,
     Closed,
@@ -147,9 +151,7 @@ impl ResidentDatabase {
     }
 
     pub(super) fn submit(&self, prepared: Preparation, cancel: Option<&Arc<AtomicBool>>) -> Reply {
-        self.dispatch(prepared, cancel)?
-            .recv()
-            .unwrap_or(Err(ResidentError::Fenced))
+        complete(self.dispatch(prepared, cancel)?)
     }
 }
 
@@ -281,6 +283,14 @@ impl ResidentDatabase {
         writes: &[ResidentWrite<'_>],
         budget: u64,
     ) -> Result<CommitPosition, ResidentError> {
+        complete(self.dispatch_with_maintenance(writes, budget)?)
+    }
+
+    pub(super) fn dispatch_with_maintenance(
+        &mut self,
+        writes: &[ResidentWrite<'_>],
+        budget: u64,
+    ) -> Result<Receiver<Reply>, ResidentError> {
         let prepared = self.prepare(writes, &AtomicBool::new(false))?;
         self.require_idle()?;
         let plan = {
@@ -296,7 +306,7 @@ impl ResidentDatabase {
                 self.rotate_for(budget, Some(demand))?;
             }
         }
-        self.submit(prepared, None)
+        self.dispatch(prepared, None)
     }
 }
 
