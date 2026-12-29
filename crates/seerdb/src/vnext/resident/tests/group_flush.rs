@@ -92,21 +92,14 @@ fn check(view: &ResidentSnapshot<'_>, leader: bool, follower: bool) {
         (leader || follower).then_some(CommitSeq::new(2))
     );
     for (key, present) in [(b"a", leader), (b"b", follower)] {
-        let expected = if present {
-            MvccLookup::Found(key.to_vec())
-        } else {
-            MvccLookup::NotFound
-        };
+        let expected = if present { Some(key.to_vec()) } else { None };
         assert_eq!(view.lookup(CREATED, key).unwrap(), expected);
     }
     assert_eq!(
         view.cut().get(),
         1 + u64::from(leader) + u64::from(follower)
     );
-    assert_eq!(
-        view.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(value.to_vec())
-    );
+    assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(value.to_vec()));
     let mut rows = vec![(b"r".to_vec(), value.to_vec())];
     let mut index = vec![(value.to_vec(), b"r".to_vec())];
     if follower {
@@ -235,10 +228,7 @@ pub(super) fn run(path: &Path, point: &str) {
                 // A cancelled leader has no write evidence. A winning
                 // leader must invalidate this read before the shared sync.
                 let view = db.snapshot();
-                assert_eq!(
-                    view.lookup(ROWS, b"r").unwrap(),
-                    MvccLookup::Found(b"old".to_vec())
-                );
+                assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
                 return Some(view.commit(&batch));
             }
             Some(db.commit(&batch))
@@ -422,10 +412,10 @@ fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
         release.send(()).unwrap();
         assert_eq!(trim.join().unwrap(), 1);
     });
-    assert_eq!(old.lookup(ROWS, b"r").unwrap(), MvccLookup::NotFound);
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), None);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"value".to_vec())
+        Some(b"value".to_vec())
     );
     db.commit(&[put(ROWS, b"r", b"next")]).unwrap();
     drop(db);
@@ -435,7 +425,7 @@ fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
             .snapshot()
             .lookup(ROWS, b"r")
             .unwrap(),
-        MvccLookup::Found(b"next".to_vec())
+        Some(b"next".to_vec())
     );
 }
 
@@ -499,7 +489,7 @@ fn shared_flush_publishes_or_fences_both_callers() {
         assert_eq!(cut, if point == "success" { 4 } else { 3 });
         assert_eq!(
             db.snapshot().lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(expected.to_vec())
+            Some(expected.to_vec())
         );
         assert_eq!(
             db.snapshot().range(ROWS, &[], &[255]).unwrap().len(),
@@ -519,7 +509,7 @@ fn dropping_the_reply_does_not_abandon_a_joined_batch() {
     let db = reopen(store_path).unwrap();
     assert_eq!(
         db.snapshot().lookup(CREATED, b"b").unwrap(),
-        MvccLookup::Found(b"b".to_vec())
+        Some(b"b".to_vec())
     );
 }
 
@@ -551,21 +541,18 @@ fn staged_history_survives_interrupted_leader_seal_and_is_trimmed() {
         let view = db.snapshot();
         assert_eq!(view.cut().get(), 1 + u64::from(committed));
         let value = if committed { b"new" } else { b"old" };
-        assert_eq!(
-            view.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(value.to_vec())
-        );
+        assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(value.to_vec()));
         assert_eq!(
             view.lookup(INDEX, b"extra").unwrap(),
-            MvccLookup::Found(b"original".to_vec())
+            Some(b"original".to_vec())
         );
-        assert_eq!(view.lookup(CREATED, b"b").unwrap(), MvccLookup::NotFound);
+        assert_eq!(view.lookup(CREATED, b"b").unwrap(), None);
         db.commit(&[put(INDEX, b"extra", b"retry")]).unwrap();
         drop(db);
         let db = reopen(path).unwrap();
         assert_eq!(
             db.snapshot().lookup(INDEX, b"extra").unwrap(),
-            MvccLookup::Found(b"retry".to_vec())
+            Some(b"retry".to_vec())
         );
     }
 }
@@ -592,7 +579,7 @@ fn grouped_restart_preserves_only_the_complete_decision_prefix() {
         assert_eq!(db.core.writer.lock().unwrap().last_owner, 4);
         assert_eq!(
             db.snapshot().lookup(ROWS, b"after").unwrap(),
-            MvccLookup::Found(b"ok".to_vec())
+            Some(b"ok".to_vec())
         );
     }
 }

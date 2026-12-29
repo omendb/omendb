@@ -11,11 +11,8 @@ fn stale_objects_fail_before_installation_and_unrelated_writes_do_not() {
     let gap = db.snapshot();
     let range = db.snapshot();
     let unrelated = db.snapshot();
-    assert_eq!(
-        point.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
-    assert_eq!(gap.lookup(ROWS, b"s").unwrap(), MvccLookup::NotFound);
+    assert_eq!(point.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(gap.lookup(ROWS, b"s").unwrap(), None);
     assert!(range.range(ROWS, b"s", b"z").unwrap().is_empty());
     assert_eq!(
         unrelated.created_at(INDEX).unwrap(),
@@ -45,10 +42,7 @@ fn final_slot_conflict_drains_without_a_new_installation_grant() {
     let (db, device, wait, resume) = paused_store(dir.path(), "last-slot");
     let old = db.snapshot();
     let follower = db.snapshot();
-    assert_eq!(
-        follower.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![126])
-    );
+    assert_eq!(follower.lookup(ROWS, b"r").unwrap(), Some(vec![126]));
     let leader = db
         .prepare(&[put(ROWS, b"r", b"last")], &AtomicBool::new(false))
         .unwrap();
@@ -83,10 +77,7 @@ fn final_slot_conflict_drains_without_a_new_installation_grant() {
     }
     assert!(db.core.writer.lock().unwrap().changed.is_empty());
     assert_eq!(device.frames.load(Ordering::Relaxed), 4);
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![126])
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(vec![126]));
     drop(device);
     drop(db);
     let db = reopen(dir.path()).unwrap();
@@ -97,7 +88,7 @@ fn final_slot_conflict_drains_without_a_new_installation_grant() {
     assert_eq!(db.core.writer.lock().unwrap().last_owner, MAX_INSTALLS);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"last".to_vec())
+        Some(b"last".to_vec())
     );
 }
 
@@ -185,12 +176,9 @@ fn repeated_final_conflicts_retain_loser_splits_and_drain_cold_owners() {
         assert_eq!(db.snapshot().created_at(CREATED).unwrap(), None);
         assert_eq!(
             db.snapshot().lookup(INDEX, b"old").unwrap(),
-            MvccLookup::Found(b"r".to_vec())
+            Some(b"r".to_vec())
         );
-        assert_eq!(
-            old.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"old".to_vec())
-        );
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         assert!(db.trim_cache().unwrap() > 2);
     }
     assert_eq!(device.syncs.load(Ordering::Relaxed), 4);

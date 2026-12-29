@@ -204,7 +204,7 @@ impl Replay {
             let key = |n| PageKey::new(id, PageId::new(n));
             let count = meta.next_page().get() as usize;
             let pages = (0..count).map(|n| self.pages[&key(n as u64)].bytes.as_slice());
-            let Some(packed) = BTreeObject::pack_resident(pages, PAGE_BYTES)? else {
+            let Some(packed) = BTreeObject::pack_resident(pages, PAGE_BYTES, *creator != 0)? else {
                 continue;
             };
             if packed.is_empty() != (*creator == 0) {
@@ -237,18 +237,32 @@ impl Replay {
     // bound and copy only its first surviving image to the new undo file.
     // Older readers continue to use their original epoch.
     fn detach_history(&mut self, undo: &UndoStore) -> Result<Vec<MvccRecord>, ResidentError> {
-        let mut links = Vec::new();
+        let mut retained = Vec::new();
         for (key, image) in &mut self.pages {
             let rewritten = BTreeObject::rewrite_resident(key.page(), &image.bytes, |record| {
                 let Some(id) = record.undo_head() else {
                     return Ok(None);
                 };
-                let head = if let RecordOwner::Aborted(owner) = record.owner() {
-                    links.push((id, owner));
-                    Some(VersionId::new(links.len() as u64))
-                } else {
-                    None
-                };
+                let mut head = None;
+                if let RecordOwner::Aborted(owner) = record.owner() {
+                    let prior = undo.get(id)?;
+                    if !matches!(prior.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
+                        || !prior
+                            .install_identity()
+                            .is_some_and(|identity| identity.txn_id() < owner)
+                    {
+                        return Err(Invalid("invalid retained rollback image"));
+                    }
+                    // A rolled-back reinsert over a deletion is absent.
+                    // Never follow the deletion's link to an older value.
+                    if !matches!(prior.value(), MvccValue::Tombstone) {
+                        if retained.len() == BASE_UNDO {
+                            return Err(Invalid("too many resident rollback images"));
+                        }
+                        retained.push(prior.with_undo_head(None));
+                        head = Some(VersionId::new(retained.len() as u64));
+                    }
+                }
                 Ok(Some(record.with_undo_head(head)))
             })?;
             if let Some(bytes) = rewritten {
@@ -256,21 +270,6 @@ impl Replay {
             }
             // Even unchanged images carry dependencies from the old epoch.
             image.location = None;
-        }
-        if links.len() > BASE_UNDO {
-            return Err(Invalid("too many resident rollback images"));
-        }
-        let mut retained = Vec::with_capacity(links.len());
-        for (id, owner) in links {
-            let record = undo.get(id)?;
-            if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
-                || !record
-                    .install_identity()
-                    .is_some_and(|identity| identity.txn_id() < owner)
-            {
-                return Err(Invalid("invalid retained rollback image"));
-            }
-            retained.push(record.with_undo_head(None));
         }
         self.undo = retained.len() as u64;
         Ok(retained)

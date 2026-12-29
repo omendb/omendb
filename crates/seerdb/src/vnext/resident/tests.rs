@@ -47,7 +47,7 @@ fn seed(db: &ResidentDatabase) {
     db.commit(&[put(ROWS, b"r", b"old"), put(INDEX, b"old", b"r")])
         .unwrap();
     assert_eq!(empty.created_at(ROWS).unwrap(), None);
-    assert_eq!(empty.lookup(INDEX, b"old").unwrap(), MvccLookup::NotFound);
+    assert_eq!(empty.lookup(INDEX, b"old").unwrap(), None);
 }
 
 fn update(db: &ResidentDatabase) {
@@ -62,10 +62,7 @@ fn update(db: &ResidentDatabase) {
         put(INDEX, b"new", b"r"),
     ])
     .unwrap();
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     assert_eq!(
         old.range(INDEX, b"", b"z").unwrap(),
         vec![(b"old".to_vec(), b"r".to_vec())]
@@ -109,12 +106,9 @@ fn split_images_restore_exact_allocation_and_continue_after_two_reopens() {
     assert_eq!(view.created_at(INDEX).unwrap(), Some(pos.csn));
     assert_eq!(
         view.lookup(ROWS, &keys[23]).unwrap(),
-        MvccLookup::Found(b"changed".to_vec())
+        Some(b"changed".to_vec())
     );
-    assert_eq!(
-        view.lookup(INDEX, b"late").unwrap(),
-        MvccLookup::Found(b"data".to_vec())
-    );
+    assert_eq!(view.lookup(INDEX, b"late").unwrap(), Some(b"data".to_vec()));
     assert_eq!(view.range(ROWS, &[], &[255]).unwrap().len(), 256);
 }
 
@@ -170,14 +164,8 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     let db = ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
         .unwrap();
     let check = |view: &ResidentSnapshot<'_>, value: &[u8]| {
-        assert_eq!(
-            view.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(value.to_vec())
-        );
-        assert_eq!(
-            view.lookup(INDEX, value).unwrap(),
-            MvccLookup::Found(b"r".to_vec())
-        );
+        assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(value.to_vec()));
+        assert_eq!(view.lookup(INDEX, value).unwrap(), Some(b"r".to_vec()));
         assert_eq!(
             view.range(ROWS, b"", b"z").unwrap(),
             vec![(b"r".to_vec(), value.to_vec())]
@@ -254,10 +242,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
         assert_eq!(old.cut().get(), 1);
         resume.send(()).unwrap();
         assert_eq!(pending.join().unwrap().csn.get(), 2);
-        assert_eq!(
-            old.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"old".to_vec())
-        );
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         assert_eq!(
             old.range(INDEX, b"", b"z").unwrap(),
             vec![(b"old".to_vec(), b"r".to_vec())]
@@ -266,7 +251,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
     assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
     drop(db);
     let db = reopen(dir.path()).unwrap();
@@ -360,10 +345,7 @@ fn copied_head_pins_status_but_snapshot_does_not() {
         writer.join().unwrap();
     });
     assert_eq!(db.core.statuses.status(owner).unwrap(), None);
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     assert_eq!(
         old.range(INDEX, b"", b"z").unwrap(),
         vec![(b"old".to_vec(), b"r".to_vec())]
@@ -385,7 +367,7 @@ fn one_live_status_covers_the_entire_installation_budget() {
         );
     }
     assert_eq!(old.created_at(ROWS).unwrap(), Some(old.cut()));
-    assert_eq!(old.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![1]));
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(vec![1]));
     assert_eq!(
         old.range(ROWS, b"", b"z").unwrap(),
         vec![(b"r".to_vec(), vec![1])]
@@ -404,13 +386,13 @@ fn one_live_status_covers_the_entire_installation_budget() {
     ));
     assert_eq!(
         before.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![(MAX_INSTALLS - 1) as u8])
+        Some(vec![(MAX_INSTALLS - 1) as u8])
     );
     drop(db);
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"last".to_vec())
+        Some(b"last".to_vec())
     );
     assert_eq!(
         db.core.statuses.status(TxnId::new(MAX_INSTALLS)).unwrap(),
@@ -474,10 +456,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
     db.commit(&[put(ROWS, b"x", b"ok")]).unwrap();
     assert_eq!(device.calls.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     drop(db);
     drop(device);
     drop(store);
@@ -488,7 +467,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     );
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }
 
@@ -512,10 +491,7 @@ fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
                     db.commit(&writes),
                     Err(ResidentError::Buffer(BufferError::NoVictim))
                 ));
-                assert_eq!(
-                    db.snapshot().lookup(ROWS, &keys[0]).unwrap(),
-                    MvccLookup::NotFound
-                );
+                assert_eq!(db.snapshot().lookup(ROWS, &keys[0]).unwrap(), None);
                 break;
             }
             other => panic!("unexpected admission result {other:?}"),
@@ -604,7 +580,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     assert_eq!(db.snapshot().created_at(INDEX).unwrap(), None);
     assert_eq!(
         db.snapshot().lookup(ROWS, &[0]).unwrap(),
-        MvccLookup::Found(b"seed".to_vec())
+        Some(b"seed".to_vec())
     );
 
     // The checkpoint owns the loser's physical split, but not its rows
@@ -613,12 +589,9 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     let position = db.commit(&[put(ROWS, &[25], b"winner")]).unwrap();
     assert_eq!(position.csn.get(), 2);
     assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
-    assert_eq!(
-        db.snapshot().lookup(ROWS, &[1]).unwrap(),
-        MvccLookup::NotFound
-    );
+    assert_eq!(db.snapshot().lookup(ROWS, &[1]).unwrap(), None);
     assert_eq!(db.snapshot().created_at(INDEX).unwrap(), None);
-    assert_eq!(old.lookup(ROWS, &[25]).unwrap(), MvccLookup::NotFound);
+    assert_eq!(old.lookup(ROWS, &[25]).unwrap(), None);
     let final_meta = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
     assert!(final_meta.next_page() >= split.next_page());
     drop(db);
@@ -652,17 +625,11 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         1
     );
     assert!(db.core.objects[slot(INDEX).unwrap()].get().is_none());
-    assert_eq!(
-        db.snapshot().lookup(ROWS, &[1]).unwrap(),
-        MvccLookup::NotFound
-    );
+    assert_eq!(db.snapshot().lookup(ROWS, &[1]).unwrap(), None);
     db.commit(&[put(INDEX, b"live", b"ok"), put(ROWS, &[0], b"updated")])
         .unwrap();
     assert_eq!(view.created_at(INDEX).unwrap(), None);
-    assert_eq!(
-        view.lookup(ROWS, &[0]).unwrap(),
-        MvccLookup::Found(b"seed".to_vec())
-    );
+    assert_eq!(view.lookup(ROWS, &[0]).unwrap(), Some(b"seed".to_vec()));
     drop(view);
     drop(db);
     let db = reopen(dir.path()).unwrap();
@@ -676,7 +643,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     );
     assert_eq!(
         db.snapshot().lookup(ROWS, &[0]).unwrap(),
-        MvccLookup::Found(b"updated".to_vec())
+        Some(b"updated".to_vec())
     );
 }
 
@@ -748,10 +715,7 @@ fn crash_child() {
         assert_eq!(point, "rotate-ack");
         db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
             .unwrap();
-        assert_eq!(
-            old.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"old".to_vec())
-        );
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         exit(42);
     }
     if point.starts_with("recycle-") {
@@ -889,22 +853,28 @@ fn check_recovered_pair(db: &ResidentDatabase, cut: u64, sealed: bool, follow_up
     assert_eq!(view.range(INDEX, &[], &[255]).unwrap(), index);
     for (object, records) in [(ROWS, rows), (INDEX, index)] {
         for (key, value) in records {
-            assert_eq!(view.lookup(object, &key).unwrap(), MvccLookup::Found(value));
+            assert_eq!(view.lookup(object, &key).unwrap(), Some(value));
         }
     }
     if cut == 0 {
-        assert_eq!(view.lookup(ROWS, b"r").unwrap(), MvccLookup::NotFound);
+        assert_eq!(view.lookup(ROWS, b"r").unwrap(), None);
     }
     if cut != 1 {
-        let old = if cut == 2 {
-            MvccLookup::Deleted
-        } else {
-            MvccLookup::NotFound
-        };
-        assert_eq!(view.lookup(INDEX, b"old").unwrap(), old);
+        assert_eq!(view.lookup(INDEX, b"old").unwrap(), None);
+        if cut == 2 && db.core.wal.segment().resident_epoch() == 0 {
+            // Before any handoff, restart must still recover the exact
+            // deletion boundary, even though logical reads see absence.
+            let tree = &view.object(INDEX).unwrap().unwrap().tree;
+            assert_eq!(
+                view.reader()
+                    .lookup(tree, &db.core.buffer, b"old", None, view.cut())
+                    .unwrap(),
+                MvccLookup::Deleted
+            );
+        }
     }
     if cut != 2 {
-        assert_eq!(view.lookup(INDEX, b"new").unwrap(), MvccLookup::NotFound);
+        assert_eq!(view.lookup(INDEX, b"new").unwrap(), None);
     }
     if sealed {
         // The physical loser survives even when neither object is visible.
@@ -977,7 +947,7 @@ fn last_installation_can_abort_and_seal_after_process_loss() {
     assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS - 1);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
+        Some(b"old".to_vec())
     );
     assert!(matches!(
         db.commit(&[put(ROWS, b"r", b"x")]),
@@ -1008,7 +978,7 @@ fn interrupted_abort_seal_retries_without_growing_the_log() {
     assert_eq!(db.snapshot().cut().get(), 1);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
+        Some(b"old".to_vec())
     );
     update(&db);
     drop(db);
@@ -1016,7 +986,7 @@ fn interrupted_abort_seal_retries_without_growing_the_log() {
     assert_eq!(db.snapshot().cut().get(), 2);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }
 

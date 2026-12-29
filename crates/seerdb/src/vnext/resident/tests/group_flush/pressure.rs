@@ -87,10 +87,7 @@ fn independent_follower_refusals_preserve_leader_completion() {
         assert_eq!(db.commit(retry).unwrap().csn.get(), 3);
         assert_eq!(device.frames.load(Ordering::Relaxed), 4);
         assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
-        assert_eq!(
-            old.lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"old".to_vec())
-        );
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         assert_eq!(old.created_at(INDEX).unwrap(), None);
         drop(device);
         drop(db);
@@ -108,7 +105,7 @@ fn independent_follower_refusals_preserve_leader_completion() {
         let db = reopen(dir.path()).unwrap();
         assert_eq!(
             db.snapshot().lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"after".to_vec())
+            Some(b"after".to_vec())
         );
     }
 }
@@ -155,7 +152,7 @@ fn folding_reuses_cleanup_space_but_abort_keeps_wal_debt() {
     for id in 2..=3 {
         assert_eq!(db.core.statuses.status(TxnId::new(id)).unwrap(), None);
     }
-    assert_eq!(old.lookup(ROWS, b"s").unwrap(), MvccLookup::NotFound);
+    assert_eq!(old.lookup(ROWS, b"s").unwrap(), None);
     // Even with pinned WAL exhausted and no new checkpoint extents
     // available, the admitted group owns a complete replacement.
     super::super::checkpoint::DENY_EXTENTS.set(true);
@@ -167,11 +164,11 @@ fn folding_reuses_cleanup_space_but_abort_keeps_wal_debt() {
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
+        Some(b"old".to_vec())
     );
     assert_eq!(
         db.snapshot().lookup(ROWS, b"s").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }
 
@@ -217,6 +214,6 @@ fn replay_debt_survives_reopen_and_failed_checkpoint() {
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }

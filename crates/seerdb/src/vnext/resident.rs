@@ -660,14 +660,26 @@ impl ResidentReader<'_> {
         self.object(id)?.map_or(Ok(None), |obj| self.creation(obj))
     }
 
-    pub fn lookup(&self, id: StorageObjectId, key: &[u8]) -> Result<MvccLookup, ResidentError> {
+    /// Return the value visible at this cut. A visible deletion stops
+    /// history traversal but, like a key never inserted, returns None.
+    pub fn lookup(
+        &self,
+        id: StorageObjectId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, ResidentError> {
         let _copies = self.protect()?;
         let Some(Object { tree, .. }) = self.object(id)? else {
-            return Ok(MvccLookup::NotFound);
+            return Ok(None);
         };
-        Ok(self
-            .reader()
-            .lookup(tree, &self.core.buffer, key, None, self.cut())?)
+        Ok(
+            match self
+                .reader()
+                .lookup(tree, &self.core.buffer, key, None, self.cut())?
+            {
+                MvccLookup::Found(value) => Some(value),
+                MvccLookup::Deleted | MvccLookup::NotFound => None,
+            },
+        )
     }
 
     pub fn range(

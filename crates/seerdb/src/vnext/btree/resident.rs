@@ -39,11 +39,11 @@ impl BTreeObject {
         })
     }
 
-    pub(crate) fn rewrite_resident(
+    pub(crate) fn rewrite_resident<E: From<BTreeError>>(
         id: PageId,
         bytes: &[u8],
-        mut rewrite: impl FnMut(&MvccRecord) -> Result<Option<MvccRecord>, BTreeError>,
-    ) -> Result<Option<Vec<u8>>, BTreeError> {
+        mut rewrite: impl FnMut(&MvccRecord) -> Result<Option<MvccRecord>, E>,
+    ) -> Result<Option<Vec<u8>>, E> {
         let bad = |reason| BTreeError::Corruption { page: id, reason };
         let page = PageRef::parse(bytes).map_err(|e| bad(e.0))?;
         page.validate_full().map_err(|e| bad(e.0))?;
@@ -54,7 +54,7 @@ impl BTreeObject {
         let mut changed = false;
         for entry in &mut entries {
             let LeafValueOwned::Inline(value) = &mut entry.value else {
-                return Err(bad("expected inline resident record"));
+                return Err(bad("expected inline resident record").into());
             };
             let record =
                 MvccRecord::from_bytes(value).map_err(|_| bad("invalid resident record"))?;
@@ -75,7 +75,7 @@ impl BTreeObject {
             &entries,
         )
         .map(Some)
-        .map_err(|e| bad(e.0))
+        .map_err(|e| bad(e.0).into())
     }
 
     pub(crate) fn validate_resident(
@@ -117,7 +117,9 @@ impl BTreeObject {
                     || leaf_level
                         .replace(page.is_leaf())
                         .is_some_and(|old| old != page.is_leaf())
-                    || page.count() == 0
+                    // Purging the last key retains a committed object's
+                    // identity as one empty leaf, never an empty subtree.
+                    || (page.count() == 0 && !(created.is_some() && page.is_leaf() && bound.get() == 1))
                 {
                     return Err(bad("inconsistent resident tree level"));
                 }

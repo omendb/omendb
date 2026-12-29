@@ -227,7 +227,7 @@ impl Core {
             }
         }
 
-        // RDB6 keeps each installation adjacent to its outcome. All page
+        // Keep each installation adjacent to its outcome. All page
         // access, undo I/O and image encoding precede the first decision.
         let mut end = group.decide(&mut writer, 0, &leader, projected)?;
         if let Some(installation) = follower {

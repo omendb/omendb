@@ -9,7 +9,9 @@ pub(super) use checkpoint::{checkpoint, epoch, initialize, recycle};
 use std::collections::BTreeMap;
 
 // One WAL segment per epoch. Only a published checkpoint switches epochs.
-const FORMAT: &[u8] = b"RDB6";
+// RDB7 permits a committed empty root after tombstone reclamation.
+// Older readers distinguish deletion from physical absence.
+const FORMAT: &[u8] = b"RDB7";
 // The epoch seed carries a rollback count and digest. An installation
 // names an undo watermark, directory count and changed pages. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.

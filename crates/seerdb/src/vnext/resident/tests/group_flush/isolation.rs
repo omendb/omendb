@@ -21,7 +21,7 @@ fn recheck_only_the_original_target_after_commit_delete_or_abort() {
         seeded(dir.path());
         let (db, _device, wait, resume) = paused_store(dir.path(), point);
         let scan = db.snapshot();
-        assert_eq!(scan.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![3]));
+        assert_eq!(scan.lookup(ROWS, b"r").unwrap(), Some(vec![3]));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut target = put(ROWS, b"r", &[2]);
         match point {
@@ -52,24 +52,20 @@ fn recheck_only_the_original_target_after_commit_delete_or_abort() {
         } else {
             assert_eq!(result.unwrap().csn.get(), 2);
         }
-        assert_eq!(
-            scan.lookup(ROWS, b"other").unwrap(),
-            MvccLookup::Found(vec![7])
-        );
-        assert_eq!(scan.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![3]));
+        assert_eq!(scan.lookup(ROWS, b"other").unwrap(), Some(vec![7]));
+        assert_eq!(scan.lookup(ROWS, b"r").unwrap(), Some(vec![3]));
         match fresh.value() {
-            MvccLookup::Deleted => assert_eq!(point, "delete"),
-            MvccLookup::Found(v) if v == &[0] => assert_eq!(point, "deplete"),
-            MvccLookup::Found(v) => {
+            None => assert_eq!(point, "delete"),
+            Some([0]) => assert_eq!(point, "deplete"),
+            Some(v) => {
                 let remaining = v[0] - 1;
                 assert_eq!(remaining, if point == "abort" { 2 } else { 1 });
                 fresh.commit(&[put(ROWS, b"r", &[remaining])]).unwrap();
                 assert_eq!(
                     db.snapshot().lookup(ROWS, b"r").unwrap(),
-                    MvccLookup::Found(vec![remaining])
+                    Some(vec![remaining])
                 );
             }
-            _ => panic!("lost target"),
         }
     }
 }
@@ -98,7 +94,7 @@ fn bounded_waits_cancel_or_time_out_without_affecting_the_writer() {
                 .recheck(ROWS, b"other", Duration::ZERO)
                 .unwrap()
                 .value(),
-            &MvccLookup::Found(vec![7])
+            Some(&[7][..])
         );
         cancel.cancel();
         assert!(matches!(a.join().unwrap(), Err(ResidentError::Cancelled)));
@@ -113,7 +109,7 @@ fn bounded_waits_cancel_or_time_out_without_affecting_the_writer() {
         b.join().unwrap().unwrap()
     });
     assert_eq!(leader.recv_timeout(TIMEOUT).unwrap().unwrap().csn.get(), 2);
-    assert_eq!(stale.value(), &MvccLookup::Found(vec![2]));
+    assert_eq!(stale.value(), Some(&[2][..]));
     db.commit(&[put(ROWS, b"r", &[1])]).unwrap();
     assert!(matches!(
         stale.commit(&[put(ROWS, b"r", &[1])]),
@@ -141,8 +137,8 @@ fn unpublished_winner_invalidates_each_kind_of_observation() {
                 .is_ok()
         );
         let observe = |view: &ResidentSnapshot<'_>| match observation {
-            "point" => assert_eq!(view.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![3])),
-            "absence" => assert_eq!(view.lookup(ROWS, b"s").unwrap(), MvccLookup::NotFound),
+            "point" => assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(vec![3])),
+            "absence" => assert_eq!(view.lookup(ROWS, b"s").unwrap(), None),
             "empty" => assert!(view.range(ROWS, b"s", b"z").unwrap().is_empty()),
             "range" => assert_eq!(
                 view.range(ROWS, b"r", b"z").unwrap(),
@@ -187,10 +183,7 @@ fn unpublished_winner_invalidates_each_kind_of_observation() {
             observe(&db.snapshot());
             assert!(!waiter.is_finished() && !follower.is_finished());
             resume.send(()).unwrap();
-            assert_eq!(
-                waiter.join().unwrap().unwrap().value(),
-                &MvccLookup::Found(vec![1])
-            );
+            assert_eq!(waiter.join().unwrap().unwrap().value(), Some(&[1][..]));
             assert!(matches!(
                 follower.join().unwrap(),
                 Err(ResidentError::SerializationFailure)

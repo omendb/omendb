@@ -56,10 +56,10 @@ fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
     ));
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"next".to_vec())
+        Some(b"next".to_vec())
     );
     resume.send(()).unwrap();
-    assert_eq!(load.join().unwrap(), MvccLookup::Found(b"old".to_vec()));
+    assert_eq!(load.join().unwrap(), Some(b"old".to_vec()));
     assert_eq!(db.rotate(u64::MAX).unwrap().get(), 3);
     let last = db.reader();
     drop(db);
@@ -67,10 +67,7 @@ fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
         ResidentDatabase::open(path),
         Err(ResidentError::Store(StoreError::Busy))
     ));
-    assert_eq!(
-        last.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"next".to_vec())
-    );
+    assert_eq!(last.lookup(ROWS, b"r").unwrap(), Some(b"next".to_vec()));
     drop(last);
     crash(path, "replay");
     let db = reopen(path).unwrap();
@@ -78,7 +75,7 @@ fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
     drop(db);
     assert_eq!(
         reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"end".to_vec())
+        Some(b"end".to_vec())
     );
 }
 
@@ -107,13 +104,10 @@ fn eviction_before_capture_keeps_split_destinations_and_predecessors() {
         old.range(ROWS, &[], &[255]).unwrap(),
         vec![(b"r".to_vec(), b"old".to_vec())]
     );
-    assert_eq!(
-        old.lookup(INDEX, b"old").unwrap(),
-        MvccLookup::Found(b"r".to_vec())
-    );
+    assert_eq!(old.lookup(INDEX, b"old").unwrap(), Some(b"r".to_vec()));
     assert_eq!(
         db.snapshot().lookup(INDEX, b"new").unwrap(),
-        MvccLookup::Found(b"r".to_vec())
+        Some(b"r".to_vec())
     );
     drop(db);
     // Simulate debris from a process killed before unlink. Recovery must
@@ -129,7 +123,7 @@ fn eviction_before_capture_keeps_split_destinations_and_predecessors() {
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"again".to_vec())
+        Some(b"again".to_vec())
     );
 }
 
@@ -154,20 +148,14 @@ fn failed_spill_preserves_dirty_owner_and_pinned_pages_are_skipped() {
     assert_eq!(db.trim_cache().unwrap(), 1);
     assert_eq!(db.core.buffer.stats().unwrap().resident_frames, 0);
     let old = db.snapshot();
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     assert_ne!(original, db.core.buffer.pin(key).unwrap().frame_ref());
     update(&db);
     assert_eq!(db.trim_cache().unwrap(), 2);
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }
 
@@ -187,23 +175,17 @@ fn concurrent_trim_and_reload_never_drop_a_new_dirty_generation() {
                 gate.wait();
                 for _ in 0..48 {
                     db.trim_cache().unwrap();
-                    assert_eq!(old.lookup(ROWS, b"r").unwrap(), MvccLookup::Found(vec![0]));
+                    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(vec![0]));
                 }
             });
         }
         barrier.wait();
         for n in 1..=24u8 {
             db.commit(&[put(ROWS, b"r", &[n])]).unwrap();
-            assert_eq!(
-                db.snapshot().lookup(ROWS, b"r").unwrap(),
-                MvccLookup::Found(vec![n])
-            );
+            assert_eq!(db.snapshot().lookup(ROWS, b"r").unwrap(), Some(vec![n]));
         }
     });
     drop(db);
     let db = reopen(dir.path()).unwrap();
-    assert_eq!(
-        db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![24])
-    );
+    assert_eq!(db.snapshot().lookup(ROWS, b"r").unwrap(), Some(vec![24]));
 }

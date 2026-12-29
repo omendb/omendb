@@ -24,7 +24,7 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RDB6 format logs installed page images and object
+checkpoint. The experimental RDB7 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
@@ -55,7 +55,7 @@ the epoch's WAL and undo and does not extend the installation budget.
 exclusive directory lock it validates the selected state, seals a terminal
 loser if needed, and builds a new epoch. No snapshots survive the handoff.
 Frozen heads no longer need undo. For an aborted head, the new undo file
-keeps just its surviving predecessor, if any. This avoids enlarging the
+keeps just its surviving value, if any. This avoids enlarging the
 leaf entry when the predecessor is larger than the aborted value.
 
 An open writer can instead call `rotate(budget)` with exclusive mutable
@@ -84,12 +84,17 @@ again. This needs temporary space for both generations.
 Both handoffs repack validated trees in key order, building leaves and
 then parent levels with new dense page IDs. The old layout remains valid
 for its own readers. If the new separators would require more pages, that
-object keeps its original layout. Repacking drops aborted inserts without
-predecessors and can remove an entire provisional tree. It retains committed
-tombstones: point reads distinguish `Deleted` from `NotFound`. Repeated use
-of the same keys can recover split space, but deleting ever more distinct
-keys can still exhaust the page limit. Ordinary checkpoints never renumber
-pages.
+object keeps its original layout. Ordinary checkpoints never renumber pages.
+
+Resident point reads and target rechecks return `None` for an absent key,
+whether deleted or never inserted. An empty value is still present. The
+underlying MVCC reader distinguishes a deletion so it can stop before
+older versions. Only a complete epoch handoff can drop that boundary:
+old readers keep their own histories, and the successor has no older
+version to expose. An aborted delete still needs its prior value; an
+aborted reinsert over a deletion needs neither record. Repacking can
+remove a whole provisional tree. A committed object that loses its last
+key keeps its creation sequence and a single empty leaf.
 
 `checkpoint_with_budget` charges the full map and each replacement image,
 including writes to reused slots. `recycle_with_budget` charges all images
@@ -184,7 +189,7 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RDB6 allows 128 installations per epoch including aborts, 32 objects, 32 inline
+RDB7 allows 128 installations per epoch including aborts, 32 objects, 32 inline
 writes per batch and 512 logical 512-byte pages. Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.

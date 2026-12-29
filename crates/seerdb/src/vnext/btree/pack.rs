@@ -3,7 +3,7 @@
 
 use super::page_v4::{self, HEADER_SIZE, InternalEntryOwned, LeafValueOwned, PageRef};
 use super::{BTreeError, BTreeObject};
-use crate::vnext::{MvccRecord, PageId, RecordOwner};
+use crate::vnext::{MvccRecord, MvccValue, PageId, RecordOwner};
 
 impl BTreeObject {
     /// Return bottom-up images (root last), or None if a different choice
@@ -11,6 +11,7 @@ impl BTreeObject {
     pub(crate) fn pack_resident<'a>(
         pages: impl ExactSizeIterator<Item = &'a [u8]>,
         page_size: usize,
+        created: bool,
     ) -> Result<Option<Vec<Vec<u8>>>, BTreeError> {
         let limit = pages.len();
         let mut entries = Vec::new();
@@ -29,14 +30,22 @@ impl BTreeObject {
                 };
                 let record =
                     MvccRecord::from_bytes(value).map_err(|_| bad("invalid resident record"))?;
-                // A committed tombstone is observable. Only an aborted
-                // insert with no surviving predecessor means NotFound.
-                if !matches!(record.owner(), RecordOwner::Aborted(_))
-                    || record.undo_head().is_some()
-                {
-                    entries.push(entry);
+                // This is a complete new epoch. Old readers and their
+                // absence boundaries remain in the predecessor. A loser
+                // can itself be a delete: only its surviving history counts.
+                match record.owner() {
+                    RecordOwner::Frozen(_) if matches!(record.value(), MvccValue::Tombstone) => {}
+                    RecordOwner::Aborted(_) if record.undo_head().is_none() => {}
+                    RecordOwner::Transaction(_) => {
+                        return Err(bad("pending owner at epoch handoff"));
+                    }
+                    _ => entries.push(entry),
                 }
             }
+        }
+        if entries.is_empty() && created {
+            let root = page_v4::empty_leaf(page_size).map_err(|_| BTreeError::EntryTooLarge)?;
+            return Ok(Some(vec![root]));
         }
         // Allocation order is not key order after splits.
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));

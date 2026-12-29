@@ -83,7 +83,7 @@ fn standing_grant_covers_the_next_checkpoint_but_not_a_second_attempt() {
     assert_eq!(db.core.undo.durable_version(), history);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
     fs::remove_dir(&spare).unwrap();
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 3);
@@ -91,10 +91,7 @@ fn standing_grant_covers_the_next_checkpoint_but_not_a_second_attempt() {
     DENY_EXTENTS.set(true);
     assert_eq!(db.checkpoint().unwrap().get(), 3);
     DENY_EXTENTS.set(false);
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     drop(old);
     drop(db);
     assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 3);
@@ -189,10 +186,7 @@ fn interrupted_rotation_never_reopens_a_superseded_writer() {
             // name the abandoned candidate, so the old writer is usable.
             assert_eq!(db.commit(&retry).unwrap().csn.get(), 3);
             assert_eq!(db.rotate(u64::MAX).unwrap().get(), 3);
-            assert_eq!(
-                old.lookup(ROWS, b"r").unwrap(),
-                MvccLookup::Found(b"old".to_vec())
-            );
+            assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         } else {
             assert!(matches!(db.commit(&retry), Err(ResidentError::Fenced)));
             assert!(matches!(db.checkpoint(), Err(ResidentError::Fenced)));
@@ -243,10 +237,7 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
         // reserve cannot have been consumed by the older build.
         assert!(dir.path().join("resident.reserve").is_file());
     });
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
     assert_eq!(expected.len(), 25);
     drop(db);
@@ -258,7 +249,7 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"last".to_vec())
+        Some(b"last".to_vec())
     );
 }
 
@@ -358,22 +349,16 @@ fn copy_budget_counts_the_map_and_only_changed_images_even_on_slot_reuse() {
             u64::from(n)
         );
     }
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     drop(db);
     crash(path, "replay");
     let db = reopen(path).unwrap();
-    assert_eq!(
-        db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![4])
-    );
+    assert_eq!(db.snapshot().lookup(ROWS, b"r").unwrap(), Some(vec![4]));
     assert_eq!(db.commit(&[put(ROWS, b"r", b"next")]).unwrap().csn.get(), 5);
     drop(db);
     assert_eq!(
         reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"next".to_vec())
+        Some(b"next".to_vec())
     );
 }
 
@@ -411,19 +396,13 @@ fn incremental_images_keep_clean_pages_and_reuse_only_unselected_slots() {
         db.checkpoint().unwrap();
         assert_eq!(fs::read(&path).unwrap(), images);
     }
-    assert_eq!(
-        old.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
-    );
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     drop(db);
     let db = reopen(dir.path()).unwrap();
-    assert_eq!(
-        db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![10])
-    );
+    assert_eq!(db.snapshot().lookup(ROWS, b"r").unwrap(), Some(vec![10]));
     assert_eq!(
         db.snapshot().lookup(INDEX, b"old").unwrap(),
-        MvccLookup::Found(b"r".to_vec())
+        Some(b"r".to_vec())
     );
 }
 

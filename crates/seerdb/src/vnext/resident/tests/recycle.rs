@@ -68,7 +68,7 @@ fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
         .collect();
     assert_eq!(rows, expected);
     drop(old);
-    assert_eq!(gap.lookup(INDEX, &[80]).unwrap(), MvccLookup::Deleted);
+    assert_eq!(gap.lookup(INDEX, &[80]).unwrap(), None);
     assert!(matches!(
         db.rotate(u64::MAX),
         Err(ResidentError::EpochPressure)
@@ -79,7 +79,7 @@ fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
     let value = (2 * MAX_INSTALLS).to_le_bytes();
     assert_eq!(
         db.snapshot().lookup(INDEX, &[80]).unwrap(),
-        MvccLookup::Found(value.to_vec())
+        Some(value.to_vec())
     );
     assert_eq!(
         db.commit(&[put(INDEX, &[80], b"again")]).unwrap().csn.get(),
@@ -92,7 +92,7 @@ fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
             .snapshot()
             .lookup(INDEX, &[80])
             .unwrap(),
-        MvccLookup::Found(b"again".to_vec())
+        Some(b"again".to_vec())
     );
 }
 
@@ -161,9 +161,22 @@ fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
             assert_eq!(pages(&db), before);
         }
         assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+        assert_eq!(db.snapshot().lookup(ROWS, &[42]).unwrap(), None);
+        // The original epoch still uses a deletion boundary. Only the
+        // complete successor may replace it with physical absence.
+        let view = db.snapshot();
+        let tree = &view.object(ROWS).unwrap().unwrap().tree;
+        let physical = view
+            .reader()
+            .lookup(tree, &db.core.buffer, &[42], None, view.cut())
+            .unwrap();
         assert_eq!(
-            db.snapshot().lookup(ROWS, &[42]).unwrap(),
-            MvccLookup::Deleted
+            physical,
+            if point == "recycle-renamed" {
+                MvccLookup::NotFound
+            } else {
+                MvccLookup::Deleted
+            }
         );
         let original = pages(&db);
         let extra: Vec<_> = (0..24u8).map(|n| [42, n]).collect();
@@ -174,15 +187,113 @@ fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
         drop(db);
         let db = reopen(path).unwrap();
         assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
-        assert_eq!(
-            db.snapshot().lookup(ROWS, &[42]).unwrap(),
-            MvccLookup::Deleted
-        );
+        assert_eq!(db.snapshot().lookup(ROWS, &[42]).unwrap(), None);
     }
 }
 
 #[test]
-fn rotation_repacks_sparse_levels_without_forgetting_deletions() {
+fn distinct_deleted_keys_do_not_accumulate_across_epochs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let mut compact_size = None;
+    // A 48-byte key plus the version header and slot allows at most
+    // four tombstones per leaf. These disjoint batches exceed 512 pages
+    // even if every deleted key were packed without internal pages.
+    for epoch in 0..6u8 {
+        let keys: Vec<_> = (0..384u16)
+            .map(|n| {
+                let mut key = [epoch; 48];
+                key[1..3].copy_from_slice(&n.to_be_bytes());
+                key
+            })
+            .collect();
+        for chunk in keys.chunks(12) {
+            let writes: Vec<_> = chunk.iter().map(|k| put(ROWS, k, b"value")).collect();
+            db.commit(&writes).unwrap();
+        }
+        let live = db.reader();
+        for chunk in keys.chunks(12) {
+            let writes: Vec<_> = chunk
+                .iter()
+                .map(|key| ResidentWrite {
+                    object: ROWS,
+                    key,
+                    value: None,
+                })
+                .collect();
+            db.commit(&writes).unwrap();
+        }
+        let gap = db.reader();
+        db.checkpoint().unwrap();
+        db.trim_cache().unwrap();
+        db.rotate(u64::MAX).unwrap();
+        let map = fs::metadata(path.join("resident.base")).unwrap().len();
+        assert_eq!(*compact_size.get_or_insert(map), map);
+        let view = db.snapshot();
+        let tree = &view.object(ROWS).unwrap().unwrap().tree;
+        assert_eq!(tree.metadata().next_page().get(), 1);
+        assert_eq!(db.core.undo.durable_version(), None);
+        assert_eq!(view.created_at(ROWS).unwrap(), Some(CommitSeq::new(1)));
+        assert_eq!(view.lookup(ROWS, &keys[0]).unwrap(), None);
+        assert!(view.range(ROWS, &[], &[255]).unwrap().is_empty());
+        assert_eq!(live.range(ROWS, &[], &[255]).unwrap().len(), keys.len());
+        assert_eq!(gap.lookup(ROWS, &keys[0]).unwrap(), None);
+        drop(live);
+        drop(gap);
+        drop(db);
+        db = reopen(path).unwrap();
+        assert_eq!(
+            db.snapshot().created_at(ROWS).unwrap(),
+            Some(CommitSeq::new(1))
+        );
+        assert_eq!(db.snapshot().lookup(ROWS, &keys[0]).unwrap(), None);
+    }
+}
+
+#[test]
+fn purged_absence_still_certifies_and_an_old_cut_survives_reinsertion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    let old = db.reader();
+    db.commit(&[ResidentWrite {
+        object: ROWS,
+        key: b"r",
+        value: None,
+    }])
+    .unwrap();
+    let gap = db.reader();
+    db.rotate(u64::MAX).unwrap();
+    let recheck = db
+        .waiter()
+        .recheck(ROWS, b"r", std::time::Duration::ZERO)
+        .unwrap();
+    assert_eq!(recheck.value(), None);
+    db.commit(&[put(ROWS, b"r", b"")]).unwrap();
+    assert!(matches!(
+        recheck.commit(&[put(ROWS, b"other", b"stale")]),
+        Err(ResidentError::SerializationFailure)
+    ));
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(gap.lookup(ROWS, b"r").unwrap(), None);
+    assert!(gap.range(ROWS, &[], &[255]).unwrap().is_empty());
+    drop(old);
+    drop(gap);
+    drop(db);
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().lookup(ROWS, b"r").unwrap(), Some(Vec::new()));
+    assert_eq!(
+        db.snapshot().created_at(ROWS).unwrap(),
+        Some(CommitSeq::new(1))
+    );
+    assert_eq!(db.snapshot().lookup(ROWS, b"other").unwrap(), None);
+}
+
+#[test]
+fn rotation_repacks_sparse_levels_without_resurrecting_deletions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let mut db = ResidentDatabase::create(path).unwrap();
@@ -256,16 +367,13 @@ fn rotation_repacks_sparse_levels_without_forgetting_deletions() {
         assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
         for (i, key) in keys.iter().enumerate() {
             let value = if i % 8 == 0 {
-                MvccLookup::Found(vec![round; 28])
+                Some(vec![round; 28])
             } else {
-                MvccLookup::Deleted
+                None
             };
             assert_eq!(db.snapshot().lookup(ROWS, key).unwrap(), value);
         }
-        assert_eq!(
-            db.snapshot().lookup(ROWS, b"absent").unwrap(),
-            MvccLookup::NotFound
-        );
+        assert_eq!(db.snapshot().lookup(ROWS, b"absent").unwrap(), None);
     }
 }
 
@@ -299,7 +407,7 @@ fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
         if epoch != 0 {
             assert_eq!(
                 old.lookup(ROWS, b"r").unwrap(),
-                MvccLookup::Found(before.to_le_bytes().to_vec())
+                Some(before.to_le_bytes().to_vec())
             );
         }
         assert_eq!(db.checkpoint().unwrap().get(), before + MAX_INSTALLS);
@@ -321,7 +429,7 @@ fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
         );
         assert_eq!(
             db.snapshot().lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found((before + MAX_INSTALLS).to_le_bytes().to_vec())
+            Some((before + MAX_INSTALLS).to_le_bytes().to_vec())
         );
     }
 }
@@ -332,7 +440,16 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     let path = dir.path();
     let db = ResidentDatabase::create(path).unwrap();
     seed(&db);
-    for _ in 0..4 {
+    // The interrupted update attempts to reinsert a deleted index key
+    // and to delete a live one. Only the latter needs a rollback value.
+    db.commit(&[put(INDEX, b"new", b"obsolete")]).unwrap();
+    db.commit(&[ResidentWrite {
+        object: INDEX,
+        key: b"new",
+        value: None,
+    }])
+    .unwrap();
+    for _ in 0..2 {
         db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     }
     drop(db);
@@ -370,6 +487,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     let db = reopen(path).unwrap();
     assert_eq!(db.core.writer.lock().unwrap().last_owner, 6);
     assert_eq!(db.core.undo.durable_version().unwrap().get(), 2);
+    assert_eq!(db.snapshot().lookup(INDEX, b"new").unwrap(), None);
     for id in 1..=2 {
         assert_eq!(
             db.core.undo.get(VersionId::new(id)).unwrap().undo_head(),
@@ -378,7 +496,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     }
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"old".to_vec())
+        Some(b"old".to_vec())
     );
     assert_eq!(
         db.snapshot().range(INDEX, b"", b"z").unwrap(),
@@ -391,13 +509,10 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     let db = reopen(path).unwrap();
     assert_eq!(db.core.writer.lock().unwrap().last_owner, 7);
     assert_eq!(db.core.undo.durable_version(), None);
-    assert_eq!(
-        db.snapshot().lookup(INDEX, b"old").unwrap(),
-        MvccLookup::Deleted
-    );
+    assert_eq!(db.snapshot().lookup(INDEX, b"old").unwrap(), None);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"new".to_vec())
+        Some(b"new".to_vec())
     );
 }
 
@@ -428,7 +543,7 @@ fn process_loss_during_rotation_never_needs_a_live_readers_files() {
         assert_eq!(db.snapshot().cut(), csn);
         assert_eq!(
             db.snapshot().lookup(ROWS, b"next").unwrap(),
-            MvccLookup::Found(b"ok".to_vec())
+            Some(b"ok".to_vec())
         );
     }
 }
@@ -503,7 +618,7 @@ fn abandoned_rollback_images_cannot_replace_a_retry_in_the_same_epoch() {
     let db = reopen(path).unwrap();
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(b"now".to_vec())
+        Some(b"now".to_vec())
     );
 }
 

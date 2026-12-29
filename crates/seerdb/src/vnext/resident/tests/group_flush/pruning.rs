@@ -48,22 +48,16 @@ fn hot_key_shortcuts_track_distinct_live_cuts_and_tombstones() {
         write(n);
     }
     assert_eq!(history(&db, ROWS, b"r"), [44, 6, 3, 1]);
-    assert_eq!(
-        sixth.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![6])
-    );
+    assert_eq!(sixth.lookup(ROWS, b"r").unwrap(), Some(vec![6]));
     drop(sixth);
     write(46);
     assert_eq!(history(&db, ROWS, b"r"), [45, 3, 1]);
-    assert_eq!(duplicate.lookup(ROWS, b"r").unwrap(), MvccLookup::Deleted);
+    assert_eq!(duplicate.lookup(ROWS, b"r").unwrap(), None);
     assert!(duplicate.range(ROWS, b"", b"z").unwrap().is_empty());
     drop(duplicate);
     write(47);
     assert_eq!(history(&db, ROWS, b"r"), [46, 1]);
-    assert_eq!(
-        first.lookup(ROWS, b"r").unwrap(),
-        MvccLookup::Found(vec![1])
-    );
+    assert_eq!(first.lookup(ROWS, b"r").unwrap(), Some(vec![1]));
     drop(first);
     write(48);
     assert_eq!(history(&db, ROWS, b"r"), [47]);
@@ -88,7 +82,7 @@ fn a_lease_before_first_insert_needs_no_version_of_the_new_key() {
         db.commit(&[put(ROWS, b"later", &[n])]).unwrap();
     }
     assert_eq!(history(&db, ROWS, b"later"), [11]);
-    assert_eq!(absent.lookup(ROWS, b"later").unwrap(), MvccLookup::NotFound);
+    assert_eq!(absent.lookup(ROWS, b"later").unwrap(), None);
     assert_eq!(
         absent.range(ROWS, b"", b"z").unwrap(),
         vec![(b"r".to_vec(), b"old".to_vec())]
@@ -137,8 +131,8 @@ fn suspended_scan_leased_after_installation_retains_old_membership() {
     assert_eq!(db.checkpoint().unwrap().get(), 20);
     assert_eq!(history(&db, INDEX, &[80]), [19, 4, 3]);
     assert!(absent.next().is_none());
-    assert_eq!(gap.lookup(INDEX, &[80]).unwrap(), MvccLookup::Deleted);
-    assert_eq!(gap.lookup(INDEX, &[80, 5]).unwrap(), MvccLookup::NotFound);
+    assert_eq!(gap.lookup(INDEX, &[80]).unwrap(), None);
+    assert_eq!(gap.lookup(INDEX, &[80, 5]).unwrap(), None);
     for batch in scan {
         rows.extend(batch.unwrap());
     }
@@ -181,14 +175,14 @@ fn interrupted_outcome_after_shortcut_preserves_the_rollback_image() {
         let value = if point == "durable" { b"new" } else { b"old" };
         assert_eq!(
             db.snapshot().lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(value.to_vec())
+            Some(value.to_vec())
         );
         db.commit(&[put(ROWS, b"r", b"again")]).unwrap();
         drop(db);
         let db = reopen(dir.path()).unwrap();
         assert_eq!(
             db.snapshot().lookup(ROWS, b"r").unwrap(),
-            MvccLookup::Found(b"again".to_vec())
+            Some(b"again".to_vec())
         );
     }
 }

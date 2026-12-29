@@ -108,12 +108,12 @@ impl<'a> ResidentWait<'a> {
 /// the predicate and assignment against this value before submitting writes.
 pub struct ResidentRecheck<'a> {
     view: ResidentSnapshot<'a>,
-    value: MvccLookup,
+    value: Option<Vec<u8>>,
 }
 
 impl ResidentRecheck<'_> {
-    pub fn value(&self) -> &MvccLookup {
-        &self.value
+    pub fn value(&self) -> Option<&[u8]> {
+        self.value.as_deref()
     }
 
     /// Certifies this target's object, not unrelated reads from the caller's
