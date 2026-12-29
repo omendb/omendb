@@ -177,7 +177,7 @@ impl Core {
         group.resolved = false;
         self.drain(&mut writer)?;
         group.resolved = true;
-        group.check_capacity(&writer, &prepared)?;
+        self.plan(&writer, &prepared, 0)?.require_ready()?;
         let remaining = writer.epoch_limit - writer.last_owner;
         writer.reservation.ensure(self, remaining)?;
         writer.reserve_checkpoint(self.layout, self.wal.segment())?;
@@ -216,7 +216,8 @@ impl Core {
             let grant = if conflict {
                 Err(ResidentError::Busy)
             } else {
-                group.check_capacity(&writer, &batch)
+                self.plan(&writer, &batch, group.members.len())
+                    .and_then(Plan::require_ready)
             };
             if let Err(error) = grant {
                 let _ = reply.send(Err(error));
@@ -245,53 +246,116 @@ impl Core {
     }
 }
 
-impl<'a> Group<'a> {
-    fn check_capacity(&self, writer: &Writer, prepared: &Preparation) -> Result<(), ResidentError> {
+enum Plan {
+    Ready,
+    Checkpoint,
+    Rotate(PageDemand),
+}
+
+impl Plan {
+    fn require_ready(self) -> Result<(), ResidentError> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Checkpoint => Err(ResidentError::WalPressure),
+            Self::Rotate(_) => Err(ResidentError::RotationRequired),
+        }
+    }
+}
+
+impl ResidentDatabase {
+    pub(super) fn require_idle(&self) -> Result<(), ResidentError> {
+        // Dropping a reply does not revoke a transferred request. With an
+        // exclusive handle, an idle window stays idle until we dispatch.
+        match *self.core.window.lock().map_err(|_| ResidentError::Fenced)? {
+            Window::Idle => Ok(()),
+            _ => Err(ResidentError::Busy),
+        }
+    }
+
+    /// Submit one blind batch, allowing at most one checkpoint or epoch
+    /// rotation before dispatch. The budget covers encoded maintenance
+    /// copies, not write reservations. Maintenance may persist even if the
+    /// write fails. Never retries a dispatched request.
+    pub fn commit_with_maintenance(
+        &mut self,
+        writes: &[ResidentWrite<'_>],
+        budget: u64,
+    ) -> Result<CommitPosition, ResidentError> {
+        let prepared = self.prepare(writes, &AtomicBool::new(false))?;
+        self.require_idle()?;
+        let plan = {
+            let writer = self.core.writer.lock().map_err(|_| ResidentError::Fenced)?;
+            self.core.plan(&writer, &prepared, 0)?
+        };
+        match plan {
+            Plan::Ready => {}
+            Plan::Checkpoint => {
+                self.checkpoint_with_budget(budget)?;
+            }
+            Plan::Rotate(demand) => {
+                self.rotate_for(budget, Some(demand))?;
+            }
+        }
+        self.submit(prepared, None)
+    }
+}
+
+impl Core {
+    // The same calculation drives exclusive maintenance and the worker's
+    // final admission. Check fixed ceilings before considering any copying.
+    fn plan(
+        &self,
+        writer: &Writer,
+        prepared: &Preparation,
+        members: usize,
+    ) -> Result<Plan, ResidentError> {
         writer
             .certify(prepared.reads)
             .map_err(|_| ResidentError::SerializationFailure)?;
-        if writer.last_owner >= writer.epoch_limit {
-            return Err(ResidentError::Limit);
+        let effects = prepared.effects.len();
+        let demand = PageDemand {
+            writes: prepared.writes,
+            allocations: self.buffer.resident_split_pages(effects) + prepared.chunks,
+        };
+        if !demand.fits(FRAMES, |_| false) {
+            return Err(ResidentError::BatchTooLarge);
         }
-        // Prior groups have drained. Each member keeps one status through
-        // publication, even when its page tags have already been folded.
-        let db = self.db;
-        let limits = db.limits;
-        if self.members.len() >= limits.owners {
+        if members >= self.limits.owners {
             return Err(ResidentError::OwnerPressure);
         }
-
-        // Each effect may rewrite a path, split every level and promote
-        // a root. A newly created leaf is already on that path. Fold the
-        // first member before reusing its worklist for the second.
-        let effects = prepared.effects.len();
+        // A joining follower reuses the folded leader's capture list.
         let pages =
-            (effects * (2 * db.buffer.resident_level_limit() + 1) + prepared.chunks).min(FRAMES);
-        if pages > limits.cleanup_pages {
+            (effects * (2 * self.buffer.resident_level_limit() + 1) + prepared.chunks).min(FRAMES);
+        if pages > self.limits.cleanup_pages {
             return Err(ResidentError::CleanupPressure);
         }
-
-        // Only this worker can append. A concurrent checkpoint can only
-        // shrink the pinned suffix. The leader's install is already in end,
-        // but its outcome still needs a grant even if it will abort.
-        let floor = db.replay_floor.load(Ordering::Acquire);
-        let end = db.wal.segment().resident_end()?;
-        let pending =
-            db.layout.install_bytes(pages) + (self.members.len() as u64 + 1) * redo::OUTCOME;
-        if end - floor + pending > limits.pinned_wal_bytes {
+        // The leader's installation is already in end; its outcome is not.
+        let pending = self.layout.install_bytes(pages) + (members as u64 + 1) * redo::OUTCOME;
+        if pending > self.limits.pinned_wal_bytes {
             return Err(ResidentError::WalPressure);
         }
-        let mut create = [false; OBJECTS];
-        for effect in &prepared.effects {
-            let index = slot(effect.object)?;
-            create[index] = db.objects[index].get().is_none();
+        // Rotation also resets replay debt. Never checkpoint first when
+        // page or installation pressure would still block this request.
+        if writer.last_owner >= writer.epoch_limit
+            || !demand.fits(self.buffer.resident_free_pages()?, |i| {
+                self.objects[i].get().is_some()
+            })
+        {
+            if writer.epoch_limit == MAX_INSTALLS + writer.last_owner {
+                return Err(ResidentError::PagePressure);
+            }
+            return Ok(Plan::Rotate(demand));
         }
-        let roots = create.iter().filter(|&&new| new).count();
-        db.buffer
-            .check_resident_capacity(effects, roots + prepared.chunks)?;
-        Ok(())
+        let floor = self.replay_floor.load(Ordering::Acquire);
+        let end = self.wal.segment().resident_end()?;
+        if end - floor + pending > self.limits.pinned_wal_bytes {
+            return Ok(Plan::Checkpoint);
+        }
+        Ok(Plan::Ready)
     }
+}
 
+impl<'a> Group<'a> {
     fn install(
         &mut self,
         writer: &mut Writer,

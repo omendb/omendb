@@ -1,6 +1,7 @@
 pub(super) mod checkpoint;
 mod group_flush;
 mod layout;
+mod maintenance;
 mod recycle;
 pub(super) mod spill;
 mod values;
@@ -197,7 +198,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
             db.submit(batch, Some(&cancel)),
             Err(ResidentError::Busy)
         ));
-        assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
+        assert_eq!(db.preparing.load(Ordering::Acquire), 1);
         resume.send(()).unwrap();
         writer.join().unwrap();
     });
@@ -258,7 +259,7 @@ fn paused_private_batch_observes_intervening_creation_and_history() {
             vec![(b"old".to_vec(), b"r".to_vec())]
         );
     });
-    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         Some(b"new".to_vec())
@@ -295,20 +296,20 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
         db.commit(&[put(ROWS, &[1; 956], b""), put(ROWS, &[1; 956], b"ok")]),
         Err(ResidentError::Tree(BTreeError::EntryTooLarge))
     ));
-    assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
+    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
     let pending = db.prepare(&writes, &cancel).unwrap();
     let result = std::panic::catch_unwind(move || {
         let _batch = pending;
         panic!("caller exited before installation");
     });
     assert!(result.is_err());
-    assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
+    assert_eq!(db.preparing.load(Ordering::Acquire), 1);
     cancel.store(true, Ordering::Release);
     assert!(matches!(
         db.submit(held, Some(&cancel)),
         Err(ResidentError::Cancelled)
     ));
-    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
     assert!(db.core.objects.iter().all(|slot| slot.get().is_none()));
     assert_eq!(db.core.writer.try_lock().unwrap().last_owner, 0);
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 1);
@@ -392,7 +393,7 @@ fn one_live_status_covers_the_entire_installation_budget() {
     assert_eq!(last.csn.get(), MAX_INSTALLS);
     assert!(matches!(
         db.commit(&[put(ROWS, b"r", b"refused")]),
-        Err(ResidentError::Limit)
+        Err(ResidentError::RotationRequired)
     ));
     assert_eq!(
         before.lookup(ROWS, b"r").unwrap(),
@@ -613,12 +614,12 @@ fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
         let before = db.snapshot();
         match db.commit(&writes) {
             Ok(_) => inserted += MAX_WRITES as u32,
-            Err(ResidentError::Buffer(BufferError::NoVictim)) => {
+            Err(ResidentError::RotationRequired) => {
                 assert_eq!(before.cut(), db.snapshot().cut());
                 assert!(db.trim_cache().unwrap() > 0);
                 assert!(matches!(
                     db.commit(&writes),
-                    Err(ResidentError::Buffer(BufferError::NoVictim))
+                    Err(ResidentError::RotationRequired)
                 ));
                 assert_eq!(db.snapshot().lookup(ROWS, &keys[0]).unwrap(), None);
                 break;
@@ -836,6 +837,16 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("maintain-") {
+        let mut db = reopen(path).unwrap();
+        db.commit_with_maintenance(
+            &[put(ROWS, b"r", b"after"), put(INDEX, b"after", b"r")],
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(point, "maintain-ack");
+        exit(42);
+    }
     if point.starts_with("rotate-") {
         let mut db = reopen(path).unwrap();
         let old = db.reader();
@@ -1089,7 +1100,7 @@ fn last_installation_can_abort_and_seal_after_process_loss() {
     );
     assert!(matches!(
         db.commit(&[put(ROWS, b"r", b"x")]),
-        Err(ResidentError::Limit)
+        Err(ResidentError::RotationRequired)
     ));
     drop(db);
     let db = reopen(dir.path()).unwrap();

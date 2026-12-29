@@ -393,7 +393,7 @@ pub(super) fn run(path: &Path, point: &str) {
         }
     });
     assert_eq!(device.syncs.load(Ordering::Relaxed), 1);
-    assert_eq!(db.core.preparing.load(Ordering::Acquire), 0);
+    assert_eq!(db.preparing.load(Ordering::Acquire), 0);
     if !matches!(point, "error" | "unwind") {
         check(&old, false, false);
         check(&db.snapshot(), point != "cancel", !conflict);
@@ -477,6 +477,37 @@ fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {
 }
 
 #[test]
+fn maintenance_never_resubmits_after_an_ambiguous_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    drop(ResidentDatabase::create(path).unwrap());
+    let (mut db, device, wait, resume) = paused_store(path, "error");
+    let result = std::thread::scope(|scope| {
+        let writer =
+            scope.spawn(|| db.commit_with_maintenance(&[put(ROWS, b"once", b"v")], u64::MAX));
+        for n in [1, 2] {
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), n);
+            resume.send(()).unwrap();
+        }
+        writer.join().unwrap()
+    });
+    assert!(result.is_err());
+    assert_eq!(device.frames.load(Ordering::Relaxed), 2);
+    assert!(matches!(
+        db.commit_with_maintenance(&[put(ROWS, b"again", b"v")], u64::MAX),
+        Err(ResidentError::Fenced)
+    ));
+    drop(device);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut().get(), 1);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"once").unwrap(),
+        Some(vec![b'v'])
+    );
+}
+
+#[test]
 fn shutdown_drains_accepted_group_after_leader_unwind() {
     let dir = tempfile::tempdir().unwrap();
     drop(ResidentDatabase::create(dir.path()).unwrap());
@@ -498,6 +529,10 @@ fn shutdown_drains_accepted_group_after_leader_unwind() {
     });
     assert!(lost.is_err());
     assert!(matches!(db.rotate(u64::MAX), Err(ResidentError::Busy)));
+    assert!(matches!(
+        db.commit_with_maintenance(&[put(ROWS, b"third", b"c")], u64::MAX),
+        Err(ResidentError::Busy)
+    ));
     assert_eq!(db.snapshot().cut().get(), 0);
     let core = Arc::downgrade(&db.core);
     let close = std::thread::spawn(move || drop(db));

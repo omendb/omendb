@@ -112,6 +112,12 @@ pub enum ResidentError {
     SerializationFailure,
     #[error("resident transaction exceeds object, record or installation limits")]
     Limit,
+    #[error("resident batch exceeds the page grant even in an empty store")]
+    BatchTooLarge,
+    #[error("resident installation or page grants exhausted; rotation may free space")]
+    RotationRequired,
+    #[error("resident batch cannot fit beside the retained data in a fresh epoch")]
+    PagePressure,
     #[error("resident owner budget exhausted")]
     OwnerPressure,
     #[error("resident cleanup page budget exhausted")]
@@ -224,6 +230,23 @@ struct Preparation {
     _slot: PreparationSlot,
 }
 
+// A provisional object may disappear during repacking. Count its root
+// against the actual directory at each admission boundary.
+#[derive(Clone, Copy)]
+struct PageDemand {
+    writes: u32,
+    allocations: usize,
+}
+
+impl PageDemand {
+    fn fits(self, free: usize, present: impl Fn(usize) -> bool) -> bool {
+        let missing = (0..OBJECTS)
+            .filter(|&i| self.writes & (1 << i) != 0 && !present(i))
+            .count();
+        self.allocations + missing <= free
+    }
+}
+
 struct PreparationSlot(Arc<AtomicUsize>);
 
 impl Drop for PreparationSlot {
@@ -271,6 +294,7 @@ fn slot(id: StorageObjectId) -> Result<usize, ResidentError> {
 /// an all-pages split cascade, inside one segment. Process-loss scope only.
 pub struct ResidentDatabase {
     worker: group::Worker,
+    preparing: Arc<AtomicUsize>,
     checkpoint: Mutex<()>,
     retired: Weak<Core>,
     core: Arc<Core>,
@@ -285,7 +309,6 @@ struct Core {
     before_capture: OnceLock<fn(&BufferPool)>,
     buffer: BufferPool,
     objects: Directory,
-    preparing: Arc<AtomicUsize>,
     window: Mutex<group::Window>,
     waits: wait::Waits,
     writer: Mutex<Writer>,
@@ -419,7 +442,6 @@ impl ResidentDatabase {
             before_capture: OnceLock::new(),
             buffer,
             objects,
-            preparing: Arc::new(AtomicUsize::new(0)),
             window: Mutex::new(group::Window::Idle),
             waits: wait::Waits::default(),
             writer: Mutex::new(Writer {
@@ -446,6 +468,7 @@ impl ResidentDatabase {
         let worker = group::Worker::start(core.clone())?;
         Ok(Self {
             worker,
+            preparing: Arc::new(AtomicUsize::new(0)),
             checkpoint: Mutex::new(()),
             retired: Weak::new(),
             core,
@@ -575,13 +598,12 @@ impl ResidentDatabase {
             return Err(ResidentError::Limit);
         }
         #[allow(deprecated, reason = "try_update is unavailable on Rust 1.89")]
-        self.core
-            .preparing
+        self.preparing
             .fetch_update(Ordering::Acquire, Ordering::Relaxed, |used| {
                 (used < PREPARATION_SLOTS).then_some(used + 1)
             })
             .map_err(|_| ResidentError::Busy)?;
-        let credit = PreparationSlot(self.core.preparing.clone());
+        let credit = PreparationSlot(self.preparing.clone());
         // The envelope is fixed-width for every owner, ordinal and undo ID.
         // Validate even superseded inputs without inventing a provisional ID.
         let scratch = [0u8; Layout::Standard.page_bytes()];

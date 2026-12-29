@@ -306,7 +306,9 @@ impl BufferPool {
             std::sync::TryLockError::WouldBlock => BufferError::ResidentWriterBusy,
             std::sync::TryLockError::Poisoned(_) => BufferError::ResidentWriterPoisoned,
         })?;
-        self.check_resident_capacity(effects, 0)?;
+        if self.resident_split_pages(effects) > self.resident_free_pages()? {
+            return Err(BufferError::NoVictim);
+        }
         Ok(Some(guard))
     }
 
@@ -315,13 +317,12 @@ impl BufferPool {
         self.frames.len().ilog2() as usize + 1
     }
 
-    pub(super) fn check_resident_capacity(
-        &self,
-        effects: usize,
-        roots: usize,
-    ) -> Result<(), BufferError> {
-        // Allow one sibling per level and one new root per effect.
-        let per_effect = self.resident_level_limit() + 1;
+    // Allow one sibling per level and one new root per effect.
+    pub(super) fn resident_split_pages(&self, effects: usize) -> usize {
+        effects.saturating_mul(self.resident_level_limit() + 1)
+    }
+
+    pub(super) fn resident_free_pages(&self) -> Result<usize, BufferError> {
         let free = if let Some(spill) = self.backing.spill() {
             self.frames.len()
                 - spill
@@ -335,10 +336,7 @@ impl BufferPool {
                 .filter(|slot| slot.meta.state() == FrameState::Free)
                 .count()
         };
-        if roots > free || effects > (free - roots) / per_effect {
-            return Err(BufferError::NoVictim);
-        }
-        Ok(())
+        Ok(free)
     }
 
     fn track_change(&self, key: PageKey) -> Result<(), BufferError> {

@@ -16,7 +16,7 @@ pub(in crate::vnext::resident) fn recycle(
         wal.sync_through(wal.append(&abort.to_bytes()?)?)?;
     }
     let cut = state.cut;
-    if build(&wal, &undo, state, arena, budget)?.is_some() {
+    if build(&wal, &undo, state, arena, budget, None)?.is_some() {
         select(&wal)?;
     }
     Ok(cut)
@@ -40,18 +40,19 @@ impl ResidentDatabase {
     /// At most one retired epoch may be pinned. A publication failure fences
     /// the writer; drop all views and reopen to discover the selected map.
     pub fn rotate(&mut self, budget: u64) -> Result<CommitSeq, ResidentError> {
+        self.rotate_for(budget, None)
+    }
+
+    pub(in crate::vnext::resident) fn rotate_for(
+        &mut self,
+        budget: u64,
+        demand: Option<PageDemand>,
+    ) -> Result<CommitSeq, ResidentError> {
         let core = &self.core;
         core.admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
-        // A transferred request belongs to the worker even after the
-        // submitting caller goes away. Idle is stable under this borrow.
-        if !matches!(
-            *core.window.lock().map_err(|_| ResidentError::Fenced)?,
-            group::Window::Idle
-        ) {
-            return Err(ResidentError::Busy);
-        }
+        self.require_idle()?;
         let cut = core.frontier.snapshot();
         let wal = core.wal.segment();
         let last_owner = {
@@ -69,7 +70,7 @@ impl ResidentDatabase {
             return Err(Invalid("live epoch disagrees with recovery"));
         }
         validate_map(&state)?;
-        let Some(next) = build(wal, &core.undo, state, arena, budget)? else {
+        let Some(next) = build(wal, &core.undo, state, arena, budget, demand)? else {
             return Ok(cut);
         };
         // Finish every fallible startup step before switching authority.
@@ -80,6 +81,9 @@ impl ResidentDatabase {
             (next.state, next.floor),
             core.limits,
         )?;
+        // A privately prepared blind write can cross the handoff. Its
+        // preparation credit belongs to the handle, not the retired epoch.
+        successor.preparing = self.preparing.clone();
         successor.retired = Arc::downgrade(core);
         let mut fence = Handoff(Some(&core.admission));
         select(wal)?;
@@ -116,6 +120,7 @@ fn build(
     mut state: Replay,
     mut arena: Arena,
     budget: u64,
+    demand: Option<PageDemand>,
 ) -> Result<Option<Rotation>, ResidentError> {
     let current = wal.resident_epoch() as u32;
     let dir = wal.resident_directory();
@@ -132,6 +137,16 @@ fn build(
     discard(dir, next)?;
     let retained = state.detach_history(undo)?;
     state.pack()?;
+    // Reject an unhelpful rotation before reserving or writing a successor.
+    if let Some(demand) = demand
+        && !demand.fits(state.free_pages(), |i| {
+            state
+                .objects
+                .contains_key(&StorageObjectId::new(i as u64 + 1))
+        })
+    {
+        return Err(ResidentError::PagePressure);
+    }
     let history = undo_store::prefix_frame_bytes(&retained)?;
     let successor =
         WAL_HEADER_BYTES as u64 + SEED_BYTES + undo_store::UNDO_HEADER_BYTES as u64 + history;

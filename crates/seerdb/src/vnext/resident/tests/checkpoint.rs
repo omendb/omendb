@@ -33,6 +33,7 @@ pub(in crate::vnext::resident) fn stage(name: &str) {
             .or_else(|| point.strip_prefix("protected-"))
             .or_else(|| point.strip_prefix("recycle-"))
             .or_else(|| point.strip_prefix("rotate-"))
+            .or_else(|| point.strip_prefix("maintain-"))
             == Some(name)
     }) {
         exit(42);

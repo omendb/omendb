@@ -115,6 +115,21 @@ plus the new WAL and undo files, including headers. Both return
 the per-attempt limit. A refusal leaves the selected map and replay floor
 unchanged. Recovery can still seal an interrupted installation.
 
+For blind writes, `commit_with_maintenance(writes, budget)` takes exclusive
+mutable access and can perform one maintenance operation before dispatch.
+It checkpoints for pinned WAL debt alone. If installation slots or page
+grants run out, it rotates instead, which also clears replay debt. It
+checks the batch against the repacked directory and free pages before
+copying the successor. The worker rechecks admission and owns the only
+write attempt. Maintenance can persist even when the write fails; the
+copy budget does not cover the write's own reservations.
+
+Ordinary commits do not run maintenance. `RotationRequired` means rotation
+may help, not that the batch will fit. `BatchTooLarge` means the batch's
+worst-case grant exceeds even an empty store. `PagePressure` means the
+retained data leaves too little room in a fresh or proposed epoch. Retry
+with a smaller batch or reduce the live set before requesting another copy.
+
 Before admitting a write group, the writer reserves the full image arena
 and a maximum-size manifest in `resident.reserve`. A checkpoint can move
 that file to `resident.build` only while the writer is idle and its replay

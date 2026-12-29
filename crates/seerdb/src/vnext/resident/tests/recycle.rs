@@ -402,7 +402,7 @@ fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
         }
         assert!(matches!(
             db.commit(&[put(ROWS, b"r", b"full")]),
-            Err(ResidentError::Limit)
+            Err(ResidentError::RotationRequired)
         ));
         if epoch != 0 {
             assert_eq!(

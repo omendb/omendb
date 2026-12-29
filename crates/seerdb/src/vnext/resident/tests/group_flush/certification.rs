@@ -70,7 +70,7 @@ fn final_slot_conflict_drains_without_a_new_installation_grant() {
     assert_eq!(db.trim_cache().unwrap(), 2);
     assert!(matches!(
         db.commit(&[put(INDEX, b"x", b"retry")]),
-        Err(ResidentError::Limit)
+        Err(ResidentError::RotationRequired)
     ));
     for n in MAX_INSTALLS - 1..=MAX_INSTALLS {
         assert_eq!(db.core.statuses.status(TxnId::new(n)).unwrap(), None);

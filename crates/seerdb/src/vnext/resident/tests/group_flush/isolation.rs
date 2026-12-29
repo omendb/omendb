@@ -40,7 +40,7 @@ fn recheck_only_the_original_target_after_commit_delete_or_abort() {
         let fresh = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| db.waiter().recheck(ROWS, b"r", TIMEOUT));
             parked(&db, 1);
-            assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
+            assert_eq!(db.preparing.load(Ordering::Acquire), 1);
             assert!(db.trim_cache().unwrap() > 0);
             assert!(!waiter.is_finished());
             resume.send(()).unwrap();

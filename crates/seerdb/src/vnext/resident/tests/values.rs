@@ -73,7 +73,7 @@ fn page_pressure_does_not_take_an_owner_or_destroy_the_prior_value() {
     let writes: Vec<_> = keys.iter().map(|k| put(ROWS, k, &value)).collect();
     assert!(matches!(
         db.commit(&writes),
-        Err(ResidentError::Buffer(BufferError::NoVictim))
+        Err(ResidentError::BatchTooLarge)
     ));
     assert_eq!(db.snapshot().created_at(ROWS).unwrap(), None);
     for n in 1..=29 {
@@ -82,7 +82,7 @@ fn page_pressure_does_not_take_an_owner_or_destroy_the_prior_value() {
     let before = db.core.wal.segment().resident_end().unwrap();
     assert!(matches!(
         db.commit(&[put(ROWS, b"r", &value)]),
-        Err(ResidentError::Buffer(BufferError::NoVictim))
+        Err(ResidentError::RotationRequired)
     ));
     assert_eq!(db.core.wal.segment().resident_end().unwrap(), before);
     assert_eq!(db.core.writer.lock().unwrap().last_owner, 29);
