@@ -96,6 +96,20 @@ first decision complete. Even when the first outcome is missing, the undo
 file can contain one unreferenced batch from the second installation.
 Recovery trims that tail after validating the prefix and sealing any loser.
 
+Each resident snapshot leases its cut. `range_batches` borrows that
+snapshot and returns up to 64 visible rows per batch, with no page pins
+between batches. Registration and cut acquisition share a mutex with the
+installer's lease scan. Neither side holds that mutex during page or undo
+I/O.
+
+A tentative head keeps its committed predecessor for rollback and readers
+arriving before publication. When copying that predecessor to undo, the
+installer links it directly to the version visible at the newest older
+leased cut, including a tombstone. If no older reader needs a version,
+the link ends there. Older readers follow the retained immutable suffix.
+This shortens hot chains on overwrite; it does not rewrite the suffix,
+reclaim file space or reduce restart's obligation to validate the log.
+
 At most two statuses remain live. Before the second member can split a
 page, the installer resolves the first member's heads and object creators
 to a terminal abort or a projected CSN above the visible cut. Retirement

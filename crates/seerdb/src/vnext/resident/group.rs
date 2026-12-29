@@ -335,7 +335,13 @@ impl<'a> Group<'a> {
             .map(|obj| &obj.tree)
             .collect();
 
-        let intents = coordinator.install_resident(&mut tx, &db.buffer, &trees, &effects)?;
+        let intents = coordinator.install_resident(
+            &mut tx,
+            &db.buffer,
+            &trees,
+            &effects,
+            &db.leased_cuts()?,
+        )?;
         // Transfer intents and preparation capacity before the first WAL
         // operation. Group::drop fences before either can be released.
         self.members.push(Member {

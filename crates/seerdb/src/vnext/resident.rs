@@ -17,7 +17,7 @@ use durable_fs::SyncClass;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const FRAMES: usize = 512;
 const PAGE_BYTES: usize = 512;
@@ -229,6 +229,9 @@ struct Core {
     window: Mutex<group::Window>,
     waits: wait::Waits,
     writer: Mutex<Writer>,
+    // Every possible cut, including the empty prefix, has a distinct
+    // slot for this open. Readers at the same cut share one lease.
+    leases: Mutex<[Weak<CommitSeq>; MAX_INSTALLS as usize + 1]>,
     copies: RwLock<()>,
     undo: UndoStore,
     appender: CommitAppender,
@@ -333,6 +336,7 @@ impl ResidentDatabase {
                 folded: None,
                 changed: Vec::with_capacity(limits.cleanup_pages.min(FRAMES)),
             }),
+            leases: Mutex::new(std::array::from_fn(|_| Weak::new())),
             copies: RwLock::new(()),
             undo,
             appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
@@ -351,6 +355,18 @@ impl ResidentDatabase {
 }
 
 impl Core {
+    // Sample once per installation, never holding registration across
+    // undo I/O. Later registrations cannot acquire an older prefix: this
+    // worker published the prior group before taking this same mutex.
+    fn leased_cuts(&self) -> Result<Vec<CommitSeq>, ResidentError> {
+        let slots = self.leases.lock().map_err(|_| ResidentError::Fenced)?;
+        Ok(slots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|cut| *cut)
+            .collect())
+    }
+
     // Drain before any new writer can move a head or copy it to undo.
     // Readers that copied an unresolved record must finish resolving it first.
     fn drain(&self, writer: &mut Writer) -> Result<(), ResidentError> {
@@ -483,10 +499,20 @@ impl ResidentDatabase {
     }
 
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
+        // Sampling before registration could race an installer that
+        // already sees a newer cut and bypasses this reader's version.
+        let mut leases = self.core.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = self.core.frontier.snapshot();
+        let slot = &mut leases[cut.get() as usize];
+        let lease = slot.upgrade().unwrap_or_else(|| {
+            let lease = Arc::new(cut);
+            *slot = Arc::downgrade(&lease);
+            lease
+        });
         ResidentSnapshot {
             db: self,
             observed: AtomicU32::new(0),
-            cut: self.core.frontier.snapshot(),
+            lease,
         }
     }
 }
@@ -495,12 +521,12 @@ impl ResidentDatabase {
 pub struct ResidentSnapshot<'a> {
     db: &'a ResidentDatabase,
     observed: AtomicU32,
-    cut: CommitSeq,
+    lease: Arc<CommitSeq>,
 }
 
 impl ResidentSnapshot<'_> {
     pub fn cut(&self) -> CommitSeq {
-        self.cut
+        *self.lease
     }
 
     /// Commit blind writes conditional on this view's reads. Every point,
@@ -510,7 +536,7 @@ impl ResidentSnapshot<'_> {
     pub fn commit(self, writes: &[ResidentWrite<'_>]) -> Result<CommitPosition, ResidentError> {
         let mut prepared = self.db.prepare(writes, &AtomicBool::new(false))?;
         prepared.reads = Some(ReadSet {
-            cut: self.cut,
+            cut: self.cut(),
             objects: self.observed.into_inner(),
         });
         self.db.submit(prepared, None)
@@ -534,11 +560,11 @@ impl ResidentSnapshot<'_> {
     fn creation(&self, obj: &Object) -> Result<Option<CommitSeq>, ResidentError> {
         let word = obj.creator.load(Ordering::Acquire);
         if word & PENDING == 0 {
-            return Ok((word != 0 && word <= self.cut.get()).then_some(CommitSeq::new(word)));
+            return Ok((word != 0 && word <= self.cut().get()).then_some(CommitSeq::new(word)));
         }
         let owner = TxnId::new(word & !PENDING);
         match self.db.core.statuses.status(owner)? {
-            Some(TransactionStatus::Committed(csn)) if csn <= self.cut => Ok(Some(csn)),
+            Some(TransactionStatus::Committed(csn)) if csn <= self.cut() => Ok(Some(csn)),
             Some(_) => Ok(None),
             None => Err(ResidentError::Invalid("missing object owner")),
         }
@@ -569,7 +595,7 @@ impl ResidentSnapshot<'_> {
         };
         Ok(self
             .reader()
-            .lookup(tree, &self.db.core.buffer, key, None, self.cut)?)
+            .lookup(tree, &self.db.core.buffer, key, None, self.cut())?)
     }
 
     pub fn range(
@@ -578,19 +604,56 @@ impl ResidentSnapshot<'_> {
         start: &[u8],
         end: &[u8],
     ) -> Result<OrderedKeyValueBatch, ResidentError> {
-        let Some(Object { tree, .. }) = ({
-            let _copies = self.protect()?;
-            self.object(id)?
-        }) else {
-            return Ok(Vec::new());
-        };
-        let reader = self.reader();
-        let mut cursor = reader.range_cursor(tree, start, end, None, self.cut);
         let mut rows = Vec::new();
-        while !cursor.is_done() {
-            let _copies = self.protect()?;
-            rows.extend(cursor.next_batch(&reader, tree, &self.db.core.buffer, 64)?);
+        for batch in self.range_batches(id, start, end)? {
+            rows.extend(batch?);
         }
         Ok(rows)
+    }
+
+    /// Scan at this cut in batches of up to 64 visible rows. Between
+    /// batches the cursor keeps the lease, not a frame or raw record pin.
+    pub fn range_batches(
+        &self,
+        id: StorageObjectId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<ResidentRange<'_>, ResidentError> {
+        let _copies = self.protect()?;
+        let source = self.object(id)?.map(|obj| {
+            let tree = &obj.tree;
+            (
+                tree,
+                self.reader()
+                    .range_cursor(tree, start, end, None, self.cut()),
+            )
+        });
+        Ok(ResidentRange { view: self, source })
+    }
+}
+
+/// Snapshot-bound range. Exhaustion and errors both terminate iteration.
+pub struct ResidentRange<'a> {
+    view: &'a ResidentSnapshot<'a>,
+    source: Option<(&'a BTreeObject, OrderedMvccRangeCursor)>,
+}
+
+impl Iterator for ResidentRange<'_> {
+    type Item = Result<OrderedKeyValueBatch, ResidentError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (tree, mut cursor) = self.source.take()?;
+        let batch = self.view.protect().and_then(|_copies| {
+            Ok(cursor.next_batch(&self.view.reader(), tree, &self.view.db.core.buffer, 64)?)
+        });
+        if let Ok(rows) = &batch {
+            if rows.is_empty() {
+                return None;
+            }
+            if !cursor.is_done() {
+                self.source = Some((tree, cursor));
+            }
+        }
+        Some(batch)
     }
 }

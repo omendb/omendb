@@ -7,7 +7,7 @@
 
 use super::{
     BTreeError, BTreeObject, BufferError, BufferPool, CommitAppendError, CommitAppender,
-    CommitPosition, DurableLogError, FinalEffect, FinalWriteSetError, InstallContext,
+    CommitPosition, CommitSeq, DurableLogError, FinalEffect, FinalWriteSetError, InstallContext,
     MvccCodecError, MvccRecord, MvccValue, OrderedMvccInstallError, OrderedMvccInstaller,
     PageDependencyTable, PageMaterialization, PrepareEffectResult, RuntimeAdmission,
     RuntimeAdmissionError, StatusTableError, StorageObjectId, Transaction, TransactionError,
@@ -139,7 +139,7 @@ impl<'a> OrderedCommitCoordinator<'a> {
             intent_guard,
             mut prepared_effects,
             mut max_required_undo,
-        } = self.prepare_set(transaction, buffer, trees, &effects, false)?;
+        } = self.prepare_set(transaction, buffer, trees, &effects, None)?;
         let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
         // Declared after intents and drain membership: unresolved Drop fences
         // and wakes waiters before either of those capabilities is released.
@@ -230,12 +230,13 @@ impl<'a> OrderedCommitCoordinator<'a> {
         buffer: &BufferPool,
         trees: &[&BTreeObject],
         effects: &[FinalEffect],
+        cuts: &[CommitSeq],
     ) -> Result<super::WriteIntentGuard<'a>, OrderedCommitError> {
         self.ensure_open()?;
         let _installer = buffer
             .admit_resident_install(effects.len())?
             .expect("resident group requires a resident pool");
-        let mut set = self.prepare_set(transaction, buffer, trees, effects, true)?;
+        let mut set = self.prepare_set(transaction, buffer, trees, effects, Some(cuts))?;
         self.apply_resident(
             buffer,
             &set.intent_guard,
@@ -266,13 +267,19 @@ impl<'a> OrderedCommitCoordinator<'a> {
         buffer: &BufferPool,
         trees: &[&'tree BTreeObject],
         effects: &[FinalEffect],
-        sizes_checked: bool,
+        resident_cuts: Option<&[CommitSeq]>,
     ) -> Result<PreparedSet<'a, 'tree>, OrderedCommitError> {
         let intent_guard = self.intents.try_acquire(transaction.id(), effects)?;
-        let objects = self.preflight(buffer, trees, effects, sizes_checked)?;
+        // Only the resident group preflights sizes during private preparation
+        // and supplies a complete set of leased cuts. Other callers must
+        // preserve every predecessor for unregistered historical readers.
+        let objects = self.preflight(buffer, trees, effects, resident_cuts.is_some())?;
         self.require_active_status(transaction.id())?;
 
-        let installer = OrderedMvccInstaller::new(self.statuses, self.undo);
+        let mut installer = OrderedMvccInstaller::new(self.statuses, self.undo);
+        if let Some(cuts) = resident_cuts {
+            installer = installer.with_resident_cuts(cuts);
+        }
         let mut prepared_effects = Vec::with_capacity(effects.len());
         let mut max_required_undo = None;
         for effect in effects {

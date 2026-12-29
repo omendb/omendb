@@ -382,6 +382,7 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
 mod certification;
 mod isolation;
 mod pressure;
+mod pruning;
 
 #[test]
 fn in_flight_spill_does_not_block_checkpoint_publication_or_ack() {

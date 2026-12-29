@@ -141,6 +141,14 @@ impl MvccRecord {
         &self.value
     }
 
+    /// Copy a complete before-image with a shorter immutable history link.
+    pub(super) fn with_undo_head(&self, undo_head: Option<VersionId>) -> Self {
+        Self {
+            undo_head,
+            ..self.clone()
+        }
+    }
+
     /// Whether this record is the same canonical final effect expected by one
     /// replay/install attempt. Content equality is intentionally separate.
     #[must_use]

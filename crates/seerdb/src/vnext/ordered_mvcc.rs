@@ -108,12 +108,22 @@ impl PrepareEffectResult {
 pub struct OrderedMvccInstaller<'a> {
     statuses: &'a TransactionStatusTable,
     undo: &'a UndoStore,
+    resident_cuts: Option<&'a [CommitSeq]>,
 }
 
 impl<'a> OrderedMvccInstaller<'a> {
     #[must_use]
     pub const fn new(statuses: &'a TransactionStatusTable, undo: &'a UndoStore) -> Self {
-        Self { statuses, undo }
+        Self {
+            statuses,
+            undo,
+            resident_cuts: None,
+        }
+    }
+
+    pub(super) fn with_resident_cuts(mut self, cuts: &'a [CommitSeq]) -> Self {
+        self.resident_cuts = Some(cuts);
+        self
     }
 
     /// Prepare one canonical final effect without mutating shared B-tree pages.
@@ -419,9 +429,53 @@ impl<'a> OrderedMvccInstaller<'a> {
             if let Some((id, _)) = history {
                 return Ok((Some(id), None));
             }
-            let id = self.undo.append(current)?;
+            let id = match self.resident_cuts {
+                Some(cuts) => self.append_resident(current, csn, cuts)?,
+                None => self.undo.append(current)?,
+            };
             return Ok((Some(id), Some(id)));
         }
+    }
+
+    // Always retain the committed predecessor of the tentative head,
+    // including a tombstone. Its own predecessor need only serve the
+    // newest leased cut strictly before it. Older cuts can follow that
+    // immutable suffix. Neither old frames nor in-flight copies change.
+    fn append_resident(
+        &self,
+        current: &MvccRecord,
+        csn: CommitSeq,
+        cuts: &[CommitSeq],
+    ) -> Result<VersionId, OrderedMvccInstallError> {
+        let Some(mut next) = current.undo_head() else {
+            return Ok(self.undo.append(current)?);
+        };
+        let mut retained = None;
+        if let Some(&cut) = cuts.iter().rev().find(|&&cut| cut < csn) {
+            let mut upper = csn;
+            loop {
+                let record = self.undo.get(next)?;
+                let RecordOwner::Frozen(version) = record.owner() else {
+                    return Err(OrderedMvccInstallError::InvalidResidentHistory(next));
+                };
+                if version >= upper {
+                    return Err(OrderedMvccInstallError::InvalidResidentHistory(next));
+                }
+                if version <= cut {
+                    retained = Some(next);
+                    break;
+                }
+                let Some(older) = record.undo_head() else {
+                    break;
+                };
+                upper = version;
+                next = older;
+            }
+        }
+        if retained == current.undo_head() {
+            return Ok(self.undo.append(current)?);
+        }
+        Ok(self.undo.append(&current.with_undo_head(retained))?)
     }
 
     fn require_predecessor_order(
@@ -502,6 +556,8 @@ pub enum OrderedMvccInstallError {
         predecessor: CommitSeq,
         replay: CommitSeq,
     },
+    #[error("invalid resident predecessor chain at {0:?}")]
+    InvalidResidentHistory(VersionId),
     #[error("ordered MVCC current slot unexpectedly contains a blob pointer")]
     UnexpectedBlobCurrent,
     #[error("ordered MVCC current slot unexpectedly contains a raw B-tree tombstone")]
