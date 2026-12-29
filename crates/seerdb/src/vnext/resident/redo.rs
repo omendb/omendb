@@ -18,15 +18,30 @@ const FORMAT: &[u8] = b"RDB8";
 const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
 const INSTALL_HEADER: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
 pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
+const IMAGE_BYTES: u64 = 16 + PAGE_BYTES as u64;
 pub(super) const fn install_bytes(pages: usize) -> u64 {
-    INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * (16 + PAGE_BYTES as u64)
+    INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * IMAGE_BYTES
 }
 const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 4;
 pub(super) const MAX_FRAME: u64 = install_bytes(FRAMES);
-pub(super) const WAL_BYTES: u64 = crate::vnext::segment_log::WAL_HEADER_BYTES as u64
-    + SEED_BYTES
-    + MAX_INSTALLS * (MAX_FRAME + OUTCOME);
+pub(super) const WAL_BYTES: u64 =
+    crate::vnext::segment_log::WAL_HEADER_BYTES as u64 + SEED_BYTES + growth(MAX_INSTALLS, FRAMES);
 const _: () = assert!(WAL_BYTES <= Lsn::MAX_OFFSET);
+
+// One existing leaf per effect. Each split adds a sibling and may
+// rewrite one parent. A new object root or promoted root also consumes
+// a page. Nothing frees page IDs within an epoch, even on abort, so
+// charge structural work against free pages only once across all slots.
+const fn image_bound(effects: usize, allocated: usize) -> usize {
+    effects + 2 * allocated
+}
+
+pub(super) const fn growth(slots: u64, free_pages: usize) -> u64 {
+    let images = image_bound(slots as usize * MAX_WRITES, free_pages) as u64;
+    let all = slots * FRAMES as u64;
+    let pages = if images < all { images } else { all };
+    slots * (install_bytes(0) + OUTCOME) + pages * IMAGE_BYTES
+}
 
 fn header(store: StoreIncarnation) -> Vec<u8> {
     [FORMAT, store.as_bytes()].concat()
@@ -59,7 +74,12 @@ pub(super) fn base(
     })
 }
 
-pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, OrderedCommitError> {
+pub(super) fn capture(
+    db: &Core,
+    writer: &mut Writer,
+    before: usize,
+    effects: usize,
+) -> Result<Vec<u8>, OrderedCommitError> {
     let mut out = header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
     let undo = db.undo.durable_version().map_or(0, VersionId::get);
@@ -78,7 +98,12 @@ pub(super) fn capture(db: &Core, writer: &mut Writer) -> Result<Vec<u8>, Ordered
     }
     // Work follows logical keys, not the lifetime of a frame. A spill
     // and reload between installation and capture cannot erase a delta.
-    db.buffer.capture_keys(&mut writer.changed)?;
+    let after = db.buffer.capture_keys(&mut writer.changed)?;
+    if after < before || writer.changed.len() > image_bound(effects, after - before) {
+        // An installer invariant failed after shared mutation. The group
+        // must fence rather than attempt an append outside its grant.
+        return Err(OrderedCommitError::Fenced);
+    }
     for &key in &writer.changed {
         let guard = db.buffer.pin(key)?;
         out.extend_from_slice(&key.object().get().to_le_bytes());
@@ -262,6 +287,12 @@ impl Replay {
         if self.objects.len() as u64 != count || total > FRAMES as u64 || input.is_empty() {
             return Err(Invalid("missing object or invalid page count"));
         }
+        let allocated = (total as usize)
+            .checked_sub(self.pages.len())
+            .ok_or(Invalid("resident page count regressed"))?;
+        if input.len() as u64 > image_bound(MAX_WRITES, allocated) as u64 * IMAGE_BYTES {
+            return Err(Invalid("installation exceeds structural WAL bound"));
+        }
         let mut last = None;
         while !input.is_empty() {
             let id = StorageObjectId::new(number(&mut input)?);
@@ -292,6 +323,10 @@ impl Replay {
         }
         self.undo = undo;
         Ok(())
+    }
+
+    pub(super) fn free_pages(&self) -> usize {
+        FRAMES - self.pages.len()
     }
 
     pub(super) fn install(

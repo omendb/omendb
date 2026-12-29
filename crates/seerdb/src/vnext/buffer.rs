@@ -354,20 +354,19 @@ impl BufferPool {
 
     // Called only by the exclusive installer. Reset after folding the
     // previous outcome, since replay already performs that exact rewrite.
-    pub(super) fn begin_capture(&self) -> Result<(), BufferError> {
+    pub(super) fn begin_capture(&self) -> Result<usize, BufferError> {
         let spill = self.backing.spill().ok_or(BufferError::NoBackingDevice)?;
-        for changed in spill
+        let mut pages = spill
             .pages
             .lock()
-            .map_err(|_| BufferError::ResidentWriterPoisoned)?
-            .values_mut()
-        {
+            .map_err(|_| BufferError::ResidentWriterPoisoned)?;
+        for changed in pages.values_mut() {
             *changed = false;
         }
-        Ok(())
+        Ok(pages.len())
     }
 
-    pub(super) fn capture_keys(&self, keys: &mut Vec<PageKey>) -> Result<(), BufferError> {
+    pub(super) fn capture_keys(&self, keys: &mut Vec<PageKey>) -> Result<usize, BufferError> {
         let spill = self.backing.spill().ok_or(BufferError::NoBackingDevice)?;
         let pages = spill
             .pages
@@ -384,7 +383,7 @@ impl BufferPool {
             }
         }
         keys.sort_unstable();
-        Ok(())
+        Ok(pages.len())
     }
 
     /// Release unpinned payloads without revoking the logical frame grant.

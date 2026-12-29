@@ -12,7 +12,7 @@ pub(in crate::vnext::resident) fn recycle(
     let (mut state, _, arena) = recover(&wal, &undo)?;
     validate_map(&state)?;
     if let Some(abort) = state.seal.take() {
-        wal.reserve(Some(OUTCOME))?;
+        wal.reserve(OUTCOME)?;
         wal.sync_through(wal.append(&abort.to_bytes()?)?)?;
     }
     let cut = state.cut;
@@ -132,8 +132,9 @@ fn build(
     discard(dir, next)?;
     let retained = state.detach_history(undo)?;
     state.pack()?;
-    let history = undo_store::prefix_bytes(&retained)?;
-    let successor = WAL_HEADER_BYTES as u64 + SEED_BYTES + history;
+    let history = undo_store::prefix_frame_bytes(&retained)?;
+    let successor =
+        WAL_HEADER_BYTES as u64 + SEED_BYTES + undo_store::UNDO_HEADER_BYTES as u64 + history;
     check_budget(&state, successor, budget)?;
     let file = fresh(dir, BUILD, manifest_bytes(&state))?;
     #[cfg(test)]
@@ -142,7 +143,7 @@ fn build(
     let undo = undo.successor(next)?;
     let wal = wal.successor(next)?;
     undo.reserve_resident(retained.len(), history)?;
-    wal.reserve(Some(SEED_BYTES))?;
+    wal.reserve(SEED_BYTES)?;
     #[cfg(test)]
     tests::checkpoint::stage("reserved");
     for record in retained {

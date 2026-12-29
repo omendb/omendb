@@ -49,9 +49,9 @@ pub(super) struct UndoLimits {
     pub payload: usize,
 }
 
-/// Exact bytes of a compact resident history, including the file header.
-pub(super) fn prefix_bytes(records: &[MvccRecord]) -> Result<u64, UndoStoreError> {
-    let mut bytes = UNDO_HEADER_BYTES as u64;
+/// Exact frame bytes to append after creating the successor header.
+pub(super) fn prefix_frame_bytes(records: &[MvccRecord]) -> Result<u64, UndoStoreError> {
+    let mut bytes = 0u64;
     for record in records {
         bytes += (FRAME_HEADER_SIZE + record.to_bytes()?.len() + FRAME_CHECKSUM_SIZE) as u64;
     }
@@ -60,9 +60,11 @@ pub(super) fn prefix_bytes(records: &[MvccRecord]) -> Result<u64, UndoStoreError
 
 impl UndoLimits {
     pub const fn bytes(self) -> u64 {
-        (UNDO_HEADER_BYTES
-            + self.records * (FRAME_HEADER_SIZE + self.payload + FRAME_CHECKSUM_SIZE))
-            as u64
+        UNDO_HEADER_BYTES as u64 + self.frame_bytes()
+    }
+
+    pub const fn frame_bytes(self) -> u64 {
+        (self.records * (FRAME_HEADER_SIZE + self.payload + FRAME_CHECKSUM_SIZE)) as u64
     }
 }
 
@@ -84,6 +86,8 @@ pub struct UndoStore {
     state: Mutex<UndoState>,
     durable_version: AtomicU64,
     fenced: AtomicBool,
+    #[cfg(test)]
+    pub(super) reservation_ceiling: AtomicU64,
     /// Declared last so the file handle closes before the component claim and
     /// the directory ownership are released.
     _lease: Arc<ComponentLease>,
@@ -150,6 +154,8 @@ impl UndoStore {
             }),
             durable_version: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
+            #[cfg(test)]
+            reservation_ceiling: AtomicU64::new(u64::MAX),
             _lease: lease,
         })
     }
@@ -228,18 +234,26 @@ impl UndoStore {
             }),
             durable_version: AtomicU64::new(durable),
             fenced: AtomicBool::new(false),
+            #[cfg(test)]
+            reservation_ceiling: AtomicU64::new(u64::MAX),
             _lease: lease,
         })
     }
 
-    pub(super) fn reserve_resident(&self, records: usize, bytes: u64) -> io::Result<()> {
+    /// Charge only future frames beyond the validated, trimmed prefix.
+    pub(super) fn reserve_resident(&self, additional: usize, append: u64) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("undo state poisoned"))?;
-        let additional = records
-            .checked_sub(state.index.len())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let bytes = state
+            .end_offset
+            .checked_add(append)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        #[cfg(test)]
+        if bytes > self.reservation_ceiling.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         state
             .index
             .try_reserve_exact(additional)

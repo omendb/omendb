@@ -178,7 +178,10 @@ impl Core {
         self.drain(&mut writer)?;
         group.resolved = true;
         group.check_capacity(&writer, &prepared)?;
-        writer.reservation.ensure(self.wal.as_ref(), &self.undo)?;
+        let remaining = writer.epoch_limit - writer.last_owner;
+        writer
+            .reservation
+            .ensure(self.wal.as_ref(), &self.undo, remaining)?;
         writer.reserve_checkpoint(self.wal.segment())?;
         if cancelled() {
             return Err(ResidentError::Cancelled);
@@ -294,7 +297,7 @@ impl<'a> Group<'a> {
         prepared: Preparation,
     ) -> Result<Installation, ResidentError> {
         let db = self.db;
-        db.buffer.begin_capture()?;
+        let before = db.buffer.begin_capture()?;
         writer.last_owner += 1;
         let next = writer.last_owner;
         let owner = TxnId::new(next);
@@ -355,7 +358,7 @@ impl<'a> Group<'a> {
         if let Some(hook) = db.before_capture.get() {
             hook(&db.buffer);
         }
-        let images = redo::capture(db, writer)?;
+        let images = redo::capture(db, writer, before, effects.len())?;
         let digest = crc32c::crc32c(&images);
         let frame = LogRecord::ResidentInstall { owner, images }.to_bytes()?;
         Ok(Installation {

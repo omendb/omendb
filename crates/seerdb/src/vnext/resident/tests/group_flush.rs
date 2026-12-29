@@ -28,7 +28,7 @@ impl ResidentLog for PausedWal {
     fn segment(&self) -> &SegmentedFileLogDevice {
         &self.wal
     }
-    fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+    fn reserve(&self, append: u64) -> io::Result<()> {
         assert_ne!(self.point, "reserve-unwind", "lost reservation worker");
         self.wal.reserve(append)
     }

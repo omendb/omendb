@@ -132,34 +132,40 @@ type Directory = [OnceLock<Object>; OBJECTS];
 
 trait ResidentLog: LogDevice {
     fn segment(&self) -> &SegmentedFileLogDevice;
-    fn reserve(&self, append: Option<u64>) -> io::Result<()>;
+    fn reserve(&self, append: u64) -> io::Result<()>;
 }
 
 impl ResidentLog for SegmentedFileLogDevice {
     fn segment(&self) -> &SegmentedFileLogDevice {
         self
     }
-    fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+    fn reserve(&self, append: u64) -> io::Result<()> {
         self.reserve_resident(append)
     }
 }
 
-// Reserve the fixed epoch envelope once per writable handle. A failed
+// Reserve the remaining epoch growth once per writable handle. A failed
 // second reservation must not repeat the first physical allocation on retry.
 enum Reservation {
-    Wal,
+    Wal { free_pages: usize },
     Undo,
     Ready,
 }
 
 impl Reservation {
-    fn ensure(&mut self, wal: &dyn ResidentLog, undo: &UndoStore) -> io::Result<()> {
-        if let Self::Wal = self {
-            wal.reserve(None)?;
+    fn ensure(&mut self, wal: &dyn ResidentLog, undo: &UndoStore, slots: u64) -> io::Result<()> {
+        if let Self::Wal { free_pages } = self {
+            wal.reserve(redo::growth(slots, *free_pages))?;
             *self = Self::Undo;
         }
         if matches!(self, Self::Undo) {
-            undo.reserve_resident(UNDO.records, UNDO.bytes())?;
+            // The rollback prefix and previous installers are already
+            // materialized. A future effect appends at most one frame.
+            let future = undo_store::UndoLimits {
+                records: slots as usize * MAX_WRITES,
+                payload: UNDO.payload,
+            };
+            undo.reserve_resident(future.records, future.frame_bytes())?;
             *self = Self::Ready;
         }
         Ok(())
@@ -346,7 +352,7 @@ impl ResidentDatabase {
         let seal = replay.seal.take();
         let retained = replay.install(&buffer, &objects)?;
         if let Some(outcome) = seal {
-            wal.reserve(Some(redo::OUTCOME))?;
+            wal.reserve(redo::OUTCOME)?;
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
         }
         undo.trim_resident_tail(retained)?;
@@ -363,7 +369,9 @@ impl ResidentDatabase {
             waits: wait::Waits::default(),
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
-                reservation: Reservation::Wal,
+                reservation: Reservation::Wal {
+                    free_pages: replay.free_pages(),
+                },
                 checkpoint_reserve: None,
                 epoch_limit: replay.start_owner + MAX_INSTALLS,
                 last_owner,

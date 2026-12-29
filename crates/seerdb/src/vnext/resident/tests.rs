@@ -126,7 +126,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
         fn segment(&self) -> &SegmentedFileLogDevice {
             &self.wal
         }
-        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+        fn reserve(&self, append: u64) -> io::Result<()> {
             self.wal.reserve(append)
         }
     }
@@ -410,8 +410,8 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
         fn segment(&self) -> &SegmentedFileLogDevice {
             &self.wal
         }
-        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
-            assert_eq!(append, None);
+        fn reserve(&self, append: u64) -> io::Result<()> {
+            assert_eq!(append, redo::growth(MAX_INSTALLS - 1, FRAMES - 1));
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err(io::ErrorKind::StorageFull.into());
             }
@@ -446,13 +446,28 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     };
     let before = lengths();
     let old = db.snapshot();
-    assert!(
-        matches!(db.commit(&writes), Err(ResidentError::Io(err)) if err.kind() == io::ErrorKind::StorageFull)
-    );
-    assert_eq!(lengths(), before);
-    assert!(db.core.objects[slot(INDEX).unwrap()].get().is_none());
-    assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
-    assert_eq!(db.snapshot().cut(), old.cut());
+    // First WAL, then undo one byte short. Retry only the failed grant:
+    // a second successful WAL reservation could double-charge physical space.
+    let required =
+        before[1] + (MAX_INSTALLS - 1) * MAX_WRITES as u64 * (28 + PAGE_BYTES as u64 / 4);
+    db.core
+        .undo
+        .reservation_ceiling
+        .store(required - 1, Ordering::Relaxed);
+    for calls in 1..=2 {
+        assert!(
+            matches!(db.commit(&writes), Err(ResidentError::Io(err)) if err.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(device.calls.load(Ordering::Relaxed), calls);
+        assert_eq!(lengths(), before);
+        assert!(db.core.objects[slot(INDEX).unwrap()].get().is_none());
+        assert_eq!(db.core.statuses.status(TxnId::new(2)).unwrap(), None);
+        assert_eq!(db.snapshot().cut(), old.cut());
+    }
+    db.core
+        .undo
+        .reservation_ceiling
+        .store(required, Ordering::Relaxed);
     assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
     db.commit(&[put(ROWS, b"x", b"ok")]).unwrap();
     assert_eq!(device.calls.load(Ordering::Relaxed), 2);
@@ -468,6 +483,103 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         Some(b"new".to_vec())
+    );
+}
+
+#[test]
+fn unexpected_extra_page_fences_before_out_of_grant_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    seed(&db);
+    let end = db.core.wal.segment().resident_end().unwrap();
+    db.core
+        .before_capture
+        .set(|buffer| {
+            // Simulate an installer regression: dirty a second existing leaf
+            // without a corresponding effect or split.
+            let page = buffer.pin(PageKey::new(INDEX, PageId::new(0))).unwrap();
+            drop(page.write().unwrap());
+        })
+        .unwrap();
+    let write = [put(ROWS, b"r", b"bad")];
+    assert!(matches!(
+        db.commit(&write),
+        Err(ResidentError::Commit(OrderedCommitError::Fenced))
+    ));
+    assert_eq!(db.core.wal.segment().resident_end().unwrap(), end);
+    assert!(matches!(db.commit(&write), Err(ResidentError::Fenced)));
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(db.core.undo.durable_version(), None);
+    update(&db);
+    drop(db);
+    assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 2);
+}
+
+#[test]
+fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let batch = |db: &ResidentDatabase, n: u8| {
+        let value = [n; 58];
+        let writes: Vec<_> = (1..=MAX_WRITES as u64)
+            .map(|id| put(StorageObjectId::new(id), b"k", &value))
+            .collect();
+        db.commit(&writes).unwrap();
+    };
+    batch(&db, 0);
+    db.rotate(u64::MAX).unwrap();
+    // Every installation now emits a full directory and 32 distinct leaf
+    // images, and appends a maximum-width predecessor for every key.
+    let wal = || {
+        fs::metadata(path.join("wal/wal-00000001.seg"))
+            .unwrap()
+            .len()
+    };
+    let history = || fs::metadata(undo_store::epoch_path(path, 1)).unwrap().len();
+    let seed = wal();
+    let header = history();
+    let pair = redo::install_bytes(MAX_WRITES) + redo::OUTCOME;
+    let frame = 28 + mvcc::RECORD_HEADER_SIZE as u64 + 58;
+    for n in 1..=MAX_INSTALLS {
+        if n == MAX_INSTALLS {
+            db.checkpoint().unwrap();
+            drop(db);
+            db = reopen(path).unwrap();
+            // Existing undo is real space, not another hypothetical prefix.
+            let ceiling = history() + MAX_WRITES as u64 * (28 + PAGE_BYTES as u64 / 4);
+            db.core
+                .undo
+                .reservation_ceiling
+                .store(ceiling, Ordering::Relaxed);
+        }
+        batch(&db, n as u8);
+        assert_eq!(wal(), seed + n * pair);
+        assert_eq!(history(), header + n * MAX_WRITES as u64 * frame);
+        assert!(wal() + redo::growth(MAX_INSTALLS - n, FRAMES - OBJECTS) <= redo::WAL_BYTES);
+    }
+    assert_eq!(
+        db.core.undo.durable_version().unwrap().get(),
+        MAX_INSTALLS * MAX_WRITES as u64
+    );
+    drop(db);
+    crash(path, "replay");
+    let mut db = reopen(path).unwrap();
+    for id in 1..=MAX_WRITES as u64 {
+        assert_eq!(
+            db.snapshot()
+                .lookup(StorageObjectId::new(id), b"k")
+                .unwrap(),
+            Some(vec![MAX_INSTALLS as u8; 58])
+        );
+    }
+    db.rotate(u64::MAX).unwrap();
+    batch(&db, 9);
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"k").unwrap(),
+        Some(vec![9; 58])
     );
 }
 
@@ -534,7 +646,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         fn segment(&self) -> &SegmentedFileLogDevice {
             &self.wal
         }
-        fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+        fn reserve(&self, append: u64) -> io::Result<()> {
             self.wal.reserve(append)
         }
     }
@@ -657,7 +769,7 @@ impl ResidentLog for CrashWal {
     fn segment(&self) -> &SegmentedFileLogDevice {
         &self.inner
     }
-    fn reserve(&self, append: Option<u64>) -> io::Result<()> {
+    fn reserve(&self, append: u64) -> io::Result<()> {
         self.inner.reserve(append)
     }
 }

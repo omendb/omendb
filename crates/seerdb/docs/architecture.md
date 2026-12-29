@@ -218,12 +218,18 @@ Admission checks three budgets before each member edits shared pages:
   can relieve `WalPressure`, but a crossing installation stays pinned from
   its first byte. This budget does not reclaim physical segment space.
 
-Before the first installation on each open or rotation, the writer asks the filesystem
-to reserve the remaining WAL and undo extents without extending either
-file. The WAL budget covers the empty base and 128 full-directory, all-page
-installations with a commit or abort each. Undo allows one before-image per
-effect, up to 4,096 new records plus a bounded rollback prefix carried
-from the previous epoch. Recovery checks both file bounds and reserves
+Before the first installation on each open or rotation, the writer reserves
+future WAL and undo growth without extending either file. Each remaining
+installation gets a full directory and an outcome, including abort. Each
+effect can rewrite one leaf. Each split allocates a sibling and can rewrite
+one parent. Since page IDs are never freed within an epoch, charging two
+images per free page **once** covers all structural work, including new
+roots. The installer checks that bound before appending. A violation after
+shared mutation fences the writer.
+
+Undo reserves one maximum frame and index entry per remaining effect
+(up to 4,096). The validated rollback prefix and earlier installations
+already occupy space. Recovery checks both file bounds and reserves
 space for a missing final abort before appending it. Reservation failure
 before installation leaves the store readable and the write retryable.
 Unsupported filesystems cannot accept writes. This does not guarantee

@@ -265,20 +265,16 @@ impl SegmentedFileLogDevice {
         self.first_segment
     }
 
-    /// Reserve the rest of this epoch (or only an interrupted outcome)
-    /// without extending the valid record prefix.
-    pub(super) fn reserve_resident(&self, append: Option<u64>) -> io::Result<()> {
+    /// Protect an append budget without extending the valid record prefix.
+    pub(super) fn reserve_resident(&self, append: u64) -> io::Result<()> {
         let state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("segmented WAL state poisoned"))?;
-        let end = match append {
-            None => self.config.segment_bytes,
-            Some(bytes) => state
-                .offset
-                .checked_add(bytes)
-                .ok_or(io::ErrorKind::StorageFull)?,
-        };
+        let end = state
+            .offset
+            .checked_add(append)
+            .ok_or(io::ErrorKind::StorageFull)?;
         if state.segment != self.first_segment || end > self.config.segment_bytes {
             return Err(io::ErrorKind::StorageFull.into());
         }
