@@ -37,8 +37,8 @@ Earlier resident formats are rejected, not upgraded.
 writer. It replays the suffix since the previous base into a private map,
 forces the WAL through the cut and replaces `resident.base` by synced rename.
 The file contains a complete placement map, directory, undo watermark
-and separate digests of the covered WAL and undo prefixes. If the cut ends inside a transaction, replay
-resumes at its installation. Only restart can seal a missing terminal outcome.
+and separate digests of the covered WAL and undo prefixes. If the cut ends
+inside a transaction, replay resumes at its installation. Only restart can seal a missing terminal outcome.
 The returned decision prefix can lead live visibility and is not an ACK.
 
 Checkpoint and restart stream the captured WAL prefix. They hash covered
@@ -69,11 +69,19 @@ including a terminal loser. This prevents a valid but stale before-image
 from changing the value recovered after an abort.
 
 Open checks the digest at both the rollback seed and the selected cut,
-along with covered overflow dependencies, during the undo index scan. Later frames may need pages from WAL replay,
-so only the selected prefix is checked against the checkpoint map. Live
+along with covered overflow dependencies, during the undo index scan.
+Later frames may need pages from WAL replay, so only the selected
+prefix is checked against the checkpoint map. Live
 checkpoint and rotation revalidate that prefix from the file in one pass,
 reading at most 64 KiB per lock acquisition and checking records after
 releasing the lock. Work still grows with the covered history.
+
+The in-memory undo index keeps each frame's end offset and running digest
+from append or open. An indexed read uses the preceding boundary to locate
+and verify one frame, even after rotation unlinks the file. A valid frame
+checksum alone cannot establish that the payload still matches the one
+indexed for this version. The index is rebuilt on open, never a substitute
+for the durable anchors.
 
 The compact map is rewritten in full. An ordinary checkpoint retains
 the epoch's WAL and undo and does not extend the installation budget.

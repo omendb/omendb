@@ -510,6 +510,34 @@ fn generate_incarnation() -> Result<StoreIncarnation, StoreError> {
 }
 
 #[cfg(test)]
+/// Observe that a released store directory is re-acquirable.
+///
+/// The last in-process holder releases the writer lock synchronously, but a
+/// directory can also be held by a spawned child process that has exited
+/// without being fully torn down yet, so observe the release against a
+/// deadline instead of requiring it to be visible at one instant. Any error
+/// other than contention fails immediately: a bounded wait must not hide a
+/// genuinely retained lock or a corrupt identity behind a retry loop.
+pub(super) fn reopen_after_release(
+    path: &Path,
+    expected: Option<StoreIncarnation>,
+) -> StoreDirectory {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match StoreDirectory::open(path, expected) {
+            Ok(store) => return store,
+            Err(StoreError::Busy) => {}
+            Err(other) => panic!("released store directory is not re-acquirable: {other:?}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "store directory still busy 10s after its last holder dropped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vnext::ids::test_incarnation;
@@ -534,32 +562,8 @@ mod tests {
         }
     }
 
-    /// Observe that a released store directory is re-acquirable.
-    ///
-    /// The last in-process holder releases the writer lock synchronously, but a
-    /// directory can also be held by a spawned child process that has exited
-    /// without being fully torn down yet, so observe the release against a
-    /// deadline instead of requiring it to be visible at one instant. Any error
-    /// other than contention fails immediately: a bounded wait must not hide a
-    /// genuinely retained lock or a corrupt identity behind a retry loop.
     fn wait_for_release(path: &Path) {
         reopen_after_release(path, None);
-    }
-
-    fn reopen_after_release(path: &Path, expected: Option<StoreIncarnation>) -> StoreDirectory {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match StoreDirectory::open(path, expected) {
-                Ok(store) => return store,
-                Err(StoreError::Busy) => {}
-                Err(other) => panic!("released store directory is not re-acquirable: {other:?}"),
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "store directory still busy 10s after its last holder dropped"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
     }
 
     #[test]

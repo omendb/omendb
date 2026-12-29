@@ -165,8 +165,7 @@ fn build(
     #[cfg(test)]
     tests::checkpoint::stage("created");
     arena.reserve_all()?;
-    let mut undo = undo.successor(next)?;
-    undo.trim_resident_tail(0, UndoDigest::default())?;
+    let undo = undo.successor(next)?;
     let wal = wal.successor(next)?;
     undo.reserve_resident(retained.len(), history)?;
     wal.reserve(SEED_BYTES)?;
@@ -184,8 +183,8 @@ fn build(
     state.start_undo = state.undo;
     let (count, digest) = undo.resident_prefix()?;
     let mut verified = UndoDigest::default();
-    undo.visit_prefix(count, &mut |_, payload, _| {
-        verified.extend(payload);
+    undo.visit_prefix(count, &mut |_, prefix, _| {
+        verified = prefix;
         Ok(())
     })?;
     if count != state.undo || verified != digest {

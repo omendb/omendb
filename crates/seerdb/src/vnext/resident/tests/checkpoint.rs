@@ -379,6 +379,78 @@ fn rollback_seed_and_covered_overflow_share_one_frame_pass() {
     );
 }
 
+fn substitute_last_frame(original: &[u8], frame: usize) -> Vec<u8> {
+    let mut stale = original.to_vec();
+    let end = stale.len() - 4;
+    assert_eq!(&stale[end - 3..end], b"old");
+    stale[end - 3..end].copy_from_slice(b"bad");
+    let crc = crc32c::crc32c(&stale[stale.len() - frame..end]);
+    stale[end..].copy_from_slice(&crc.to_le_bytes());
+    stale
+}
+
+fn reject_stale_reads(view: &ResidentReader<'_>) {
+    let stale = |err| {
+        assert!(
+            matches!(
+                err,
+                ResidentError::Read(OrderedMvccReadError::Undo(UndoStoreError::Corruption(
+                    "undo payload disagrees with index"
+                )))
+            ),
+            "{err:?}"
+        )
+    };
+    stale(view.lookup(ROWS, b"r").unwrap_err());
+    let mut scan = view.range_batches(ROWS, b"", b"z").unwrap();
+    stale(scan.next().unwrap().unwrap_err());
+    assert!(scan.next().is_none());
+}
+
+#[test]
+fn leased_reads_check_the_original_frame_even_after_epoch_retirement() {
+    use std::io::{Seek, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+    let reader = db.reader();
+    db.commit(&[put(ROWS, b"r", b"new")]).unwrap();
+    let undo = undo_store::epoch_path(path, 0);
+    let original = fs::read(&undo).unwrap();
+    let stale = substitute_last_frame(&original, original.len() - undo_store::UNDO_HEADER_BYTES);
+    let mut file = fs::OpenOptions::new().write(true).open(&undo).unwrap();
+    for retired in [false, true] {
+        if retired {
+            db.rotate(u64::MAX).unwrap();
+            db.commit(&[put(ROWS, b"r", b"end")]).unwrap();
+            assert!(!undo.exists());
+            assert_eq!(db.core.undo.durable_version(), Some(VersionId::new(1)));
+        }
+        file.rewind().unwrap();
+        file.write_all(&stale).unwrap();
+        reject_stale_reads(&reader);
+        let current = if retired { b"end" } else { b"new" };
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(current.to_vec())
+        );
+        file.rewind().unwrap();
+        file.write_all(&original).unwrap();
+        assert_eq!(reader.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    }
+    drop(reader);
+    drop(db);
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    db.commit(&[put(ROWS, b"r", b"after")]).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"after".to_vec())
+    );
+}
+
 #[test]
 fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
     for (epoch, sealed, covered) in [(0, false, false), (1, true, false), (1, true, true)] {
@@ -411,12 +483,7 @@ fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
         let before = fs::read(&wal).unwrap();
         let undo = undo_store::epoch_path(path, epoch);
         let original = fs::read(&undo).unwrap();
-        let mut stale = original.clone();
-        let end = stale.len() - 4;
-        assert_eq!(&stale[end - 3..end], b"old");
-        stale[end - 3..end].copy_from_slice(b"bad");
-        let crc = crc32c::crc32c(&stale[stale.len() - frame..end]);
-        stale[end..].copy_from_slice(&crc.to_le_bytes());
+        let stale = substitute_last_frame(&original, frame);
         let selected = fs::read(path.join("resident.base")).unwrap();
         fs::write(&undo, &stale).unwrap();
         let expected = if covered {
@@ -431,8 +498,36 @@ fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
             )
         };
         if let Some(mut db) = live {
-            rejected(db.checkpoint().unwrap_err());
-            rejected(db.rotate(u64::MAX).unwrap_err());
+            reject_stale_reads(&db.reader());
+            // A covered scan recomputes the entire map anchor. Suffix
+            // replay can reject a changed indexed frame even earlier.
+            for error in [
+                db.checkpoint().unwrap_err(),
+                db.rotate(u64::MAX).unwrap_err(),
+            ] {
+                if covered {
+                    rejected(error);
+                } else {
+                    assert!(matches!(
+                        error,
+                        ResidentError::Undo(UndoStoreError::Corruption(
+                            "undo payload disagrees with index"
+                        ))
+                    ));
+                }
+            }
+            // A writer must inspect the predecessor under the aborted
+            // head before replacing it. A failed install fences the group.
+            let writes = [put(ROWS, b"r", b"unexpected")];
+            assert!(matches!(
+                db.commit(&writes),
+                Err(ResidentError::Commit(OrderedCommitError::Install(
+                    OrderedMvccInstallError::Undo(UndoStoreError::Corruption(
+                        "undo payload disagrees with index"
+                    ))
+                )))
+            ));
+            assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
         }
         rejected(reopen(path).err().unwrap());
         rejected(after_release(|| ResidentDatabase::recycle(path)).unwrap_err());

@@ -274,7 +274,8 @@ impl Replay {
         }
         // Every predecessor must already be independent of the live table.
         for version in self.undo + 1..=undo {
-            let record = history.read(VersionId::new(version), Some(&mut self.undo_digest))?;
+            let (record, digest) = history.read_indexed(VersionId::new(version))?;
+            self.undo_digest = digest;
             self.check_value(&record, |_| true)?;
             if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
                 || !record

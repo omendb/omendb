@@ -396,10 +396,10 @@ impl Selected {
         let mut digest = UndoDigest::default();
         let mut rollback = digest;
         let mut seen = 0;
-        let result = scan(state.undo, &mut |id, payload, record| {
+        let result = scan(state.undo, &mut |id, prefix, record| {
             if id.get() <= state.undo {
                 seen = id.get();
-                digest.extend(payload);
+                digest = prefix;
                 if seen == state.start_undo {
                     rollback = digest;
                 }
