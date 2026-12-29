@@ -7,7 +7,7 @@ fn full_width_fences_and_rollback_survive_handoff() {
     let db = ResidentDatabase::create(path).unwrap();
     assert_eq!(db.core.buffer.page_size(), 4096);
     assert_eq!(db.core.wal.segment().segment_bytes(), 21_196_896);
-    let large = [3; MAX_VALUE];
+    let large = [3; MAX_INLINE];
     db.commit(&[put(ROWS, b"r", &large)]).unwrap();
     // Every separator needs the final byte. Descending insertion forces
     // repeated splits on the fenced side, including internal promotions.
@@ -19,16 +19,38 @@ fn full_width_fences_and_rollback_survive_handoff() {
         })
         .collect();
     for chunk in keys.rchunks(16) {
-        let writes: Vec<_> = chunk.iter().rev().map(|key| put(INDEX, key, b"")).collect();
+        // Alternate empty inline entries with one-chunk references. Both
+        // have a maximum-width key and the same physical leaf cost.
+        let writes: Vec<_> = chunk
+            .iter()
+            .rev()
+            .map(|key| {
+                put(
+                    INDEX,
+                    key,
+                    if key[954] % 2 == 0 { &key[954..] } else { b"" },
+                )
+            })
+            .collect();
         db.commit(&writes).unwrap();
     }
-    let expected: Vec<_> = keys.iter().map(|key| (key.to_vec(), Vec::new())).collect();
+    let expected: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let value = if key[954] % 2 == 0 {
+                vec![key[954]]
+            } else {
+                Vec::new()
+            };
+            (key.to_vec(), value)
+        })
+        .collect();
     let before = db.snapshot();
     let meta = before.object(INDEX).unwrap().unwrap().tree.metadata();
     // At most five children per internal and four entries per leaf.
     assert!(meta.next_page().get() > 32);
     let end = db.core.wal.segment().resident_end().unwrap();
-    for rejected in [put(INDEX, &keys[63], b"x"), put(INDEX, &[8; 956], b"")] {
+    for rejected in [put(INDEX, &[7; 956], b"x"), put(INDEX, &[8; 956], b"")] {
         assert!(matches!(
             db.commit(&[put(ROWS, b"r", b"bad"), rejected]),
             Err(ResidentError::Tree(BTreeError::EntryTooLarge))
@@ -52,7 +74,7 @@ fn full_width_fences_and_rollback_survive_handoff() {
     db.rotate(u64::MAX).unwrap();
     assert_eq!(db.core.undo.durable_version(), Some(VersionId::new(1)));
     db.commit(&[
-        put(ROWS, b"r", &[4; MAX_VALUE]),
+        put(ROWS, b"r", &[4; MAX_INLINE]),
         ResidentWrite {
             object: INDEX,
             key: &keys[63],
@@ -68,7 +90,7 @@ fn full_width_fences_and_rollback_survive_handoff() {
     assert_eq!(db.snapshot().lookup(INDEX, &keys[63]).unwrap(), None);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
-        Some(vec![4; MAX_VALUE])
+        Some(vec![4; MAX_INLINE])
     );
     db.commit(&[put(INDEX, &keys[63], b"")]).unwrap();
     drop(db);
@@ -91,7 +113,7 @@ fn reject_unknown_or_inconsistent_layout_before_repairing_tails() {
     drop(db);
     let map = path.join("resident.base");
     let selected = fs::read(&map).unwrap();
-    assert_eq!(&selected[..4], b"RDB9");
+    assert_eq!(&selected[..4], b"RD10");
     let files = [
         path.join("wal/wal-00000000.seg"),
         undo_store::epoch_path(path, 0),
@@ -102,7 +124,7 @@ fn reject_unknown_or_inconsistent_layout_before_repairing_tails() {
         fs::write(file, &bytes).unwrap();
         bytes
     });
-    for marker in [b"RDB8", b"T512"] {
+    for marker in [b"RDB9", b"T510"] {
         let mut wrong = selected[..selected.len() - 4].to_vec();
         wrong[..4].copy_from_slice(marker);
         wrong.extend_from_slice(&crc32c::crc32c(&wrong).to_le_bytes());

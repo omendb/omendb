@@ -265,7 +265,8 @@ impl<'a> Group<'a> {
         // a root. A newly created leaf is already on that path. Fold the
         // first member before reusing its worklist for the second.
         let effects = prepared.effects.len();
-        let pages = (effects * (2 * db.buffer.resident_level_limit() + 1)).min(FRAMES);
+        let pages =
+            (effects * (2 * db.buffer.resident_level_limit() + 1) + prepared.chunks).min(FRAMES);
         if pages > limits.cleanup_pages {
             return Err(ResidentError::CleanupPressure);
         }
@@ -286,7 +287,8 @@ impl<'a> Group<'a> {
             create[index] = db.objects[index].get().is_none();
         }
         let roots = create.iter().filter(|&&new| new).count();
-        db.buffer.check_resident_capacity(effects, roots)?;
+        db.buffer
+            .check_resident_capacity(effects, roots + prepared.chunks)?;
         Ok(())
     }
 
@@ -315,6 +317,7 @@ impl<'a> Group<'a> {
         );
         let mut tx = coordinator.begin_write(owner)?;
         for effect in &effects {
+            overflow::install(&db.buffer, effect)?;
             let object = descriptor(effect.object());
             let entry = &db.objects[slot(effect.object())?];
             if let Some(obj) = entry.get() {
@@ -357,7 +360,7 @@ impl<'a> Group<'a> {
         if let Some(hook) = db.before_capture.get() {
             hook(&db.buffer);
         }
-        let images = redo::capture(db, writer, before, effects.len())?;
+        let images = redo::capture(db, writer, before, effects.len(), prepared.chunks)?;
         let digest = crc32c::crc32c(&images);
         let frame = LogRecord::ResidentInstall { owner, images }.to_bytes()?;
         Ok(Installation {

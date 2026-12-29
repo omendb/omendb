@@ -16,7 +16,7 @@ const BUILD: &str = "resident.build";
 const RESERVE: &str = "resident.reserve";
 // Store header, nine u64 fields, SHA-256 WAL anchor and manifest CRC.
 const FIXED: usize = HEADER_BYTES + 9 * 8 + 32 + 4;
-const LIMIT: usize = FIXED + OBJECTS * 32 + FRAMES * 16;
+const LIMIT: usize = FIXED + OBJECTS * 32 + FRAMES * 32;
 
 fn coverage(
     wal: &SegmentedFileLogDevice,
@@ -110,7 +110,7 @@ fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
 }
 
 fn manifest_bytes(state: &Replay) -> u64 {
-    (FIXED + state.objects.len() * 32 + state.pages.len() * 16) as u64
+    (FIXED + state.objects.len() * 32 + (state.pages.len() + state.chunks().count()) * 16) as u64
 }
 
 // The selected map stays pinned and the candidate is immutable through
@@ -236,6 +236,18 @@ fn stage_map(
             let location = arena.place(key, &state.pages[&key], dependencies)?;
             out.extend_from_slice(&location.offset().to_le_bytes());
             out.extend_from_slice(&u64::from(location.checksum()).to_le_bytes());
+        }
+    }
+    // The sparse suffix carries explicit keys, in descending order.
+    for (&key, image) in state.chunks() {
+        let location = arena.place(key, image, dependencies)?;
+        for word in [
+            key.object().get(),
+            key.page().get(),
+            location.offset(),
+            u64::from(location.checksum()),
+        ] {
+            out.extend_from_slice(&word.to_le_bytes());
         }
     }
     arena.sync()?;
@@ -428,8 +440,53 @@ fn load_map(
             state.pages.insert(key, image);
         }
     }
-    if !input.is_empty() {
-        return Err(Invalid("trailing checkpoint bytes"));
+    // Even a superseded version stays charged until rotation. Require a
+    // dense sequence ending at chunk zero for every sparse identity.
+    let mut last = None;
+    let mut count = 0;
+    while !input.is_empty() {
+        let key = PageKey::new(
+            StorageObjectId::new(number(&mut input)?),
+            PageId::new(number(&mut input)?),
+        );
+        let id = overflow::identity(key);
+        if !overflow::is_chunk(key)
+            || id.txn_id().get() == 0
+            || id.txn_id().get() > state.last_owner
+            || id.ordinal() as usize >= MAX_WRITES
+            || state.pages.len() == FRAMES
+            || last.is_some_and(|prior| key >= prior)
+        {
+            return Err(Invalid("invalid version page directory"));
+        }
+        let offset = number(&mut input)?;
+        let checksum =
+            u32::try_from(number(&mut input)?).map_err(|_| Invalid("invalid version checksum"))?;
+        let image = arena.read(key, ImageLocation::new(offset, checksum), dependencies)?;
+        let index = key.page().get() as u32;
+        if count != 0
+            && last.is_none_or(|prev: PageKey| {
+                overflow::identity(prev) != id || prev.page().get() != key.page().get() + 1
+            })
+        {
+            return Err(Invalid("noncontiguous version pages"));
+        }
+        count += 1;
+        if index == 0 {
+            let len = overflow::length(&image.bytes)?;
+            if count != (len + 4).div_ceil(layout.page_bytes()) {
+                return Err(Invalid("wrong version page count"));
+            }
+            count = 0;
+        }
+        state.pages.insert(key, image);
+        last = Some(key);
+    }
+    if count != 0 {
+        return Err(Invalid("incomplete version pages"));
+    }
+    for n in 1..=state.undo {
+        state.check_value(&undo.get(VersionId::new(n))?, |_| true)?;
     }
     validate_map(&state)?;
     Ok((state, resume, crossing))

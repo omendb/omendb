@@ -149,6 +149,53 @@ fn paused_with_limits(
     (db, device, wait, resume)
 }
 
+#[test]
+fn cancelled_overflow_leader_and_durable_follower_share_a_cold_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, b"r", &[1; 9000])]).unwrap();
+    drop(db);
+    let (mut db, device, wait, resume) = paused_store(path, "overflow");
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| db.commit_cancellable(&[put(ROWS, b"r", &[2; 9999])], &cancel));
+        assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+        assert_eq!(db.checkpoint().unwrap().get(), 1);
+        db.trim_cache().unwrap();
+        let follower = scope.spawn(|| db.commit(&[put(ROWS, b"s", &[3; 12000])]));
+        wait_for_join(&db);
+        cancel.store(true, Ordering::Release);
+        resume.send(()).unwrap();
+        assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4);
+        db.trim_cache().unwrap();
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(vec![1; 9000])
+        );
+        assert_eq!(db.snapshot().lookup(ROWS, b"s").unwrap(), None);
+        assert_eq!(db.checkpoint().unwrap().get(), 2);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            leader.join().unwrap(),
+            Err(ResidentError::Cancelled)
+        ));
+        assert_eq!(follower.join().unwrap().unwrap().csn.get(), 2);
+    });
+    assert_eq!(device.syncs.load(Ordering::Acquire), 1);
+    drop(device);
+    db.rotate(u64::MAX).unwrap();
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().range(ROWS, b"a", b"z").unwrap(),
+        vec![
+            (b"r".to_vec(), vec![1; 9000]),
+            (b"s".to_vec(), vec![3; 12000])
+        ]
+    );
+}
+
 fn wait_for_join(db: &ResidentDatabase) {
     let deadline = Instant::now() + TIMEOUT;
     while !matches!(*db.core.window.lock().unwrap(), group::Window::Joined(..)) {

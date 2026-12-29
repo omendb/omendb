@@ -7,6 +7,64 @@ fn end(db: &ResidentDatabase) -> u64 {
     db.core.wal.segment().resident_end().unwrap()
 }
 
+#[test]
+fn version_chunks_are_charged_before_install_and_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let chunks = 2;
+    let pages = ONE_PATH + chunks;
+    let wal = Layout::Standard.install_bytes(pages) + redo::OUTCOME;
+    let limits = ResidentLimits {
+        cleanup_pages: pages - 1,
+        pinned_wal_bytes: wal - 1,
+        ..ResidentLimits::default()
+    };
+    let db = ResidentDatabase::create_with_limits(path, limits).unwrap();
+    db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+    db.checkpoint().unwrap();
+    let start = end(&db);
+    let writes = [put(ROWS, b"r", &[7; 4093])];
+    assert!(matches!(
+        db.commit(&writes),
+        Err(ResidentError::CleanupPressure)
+    ));
+    assert_eq!(end(&db), start);
+    drop(db);
+    let limits = ResidentLimits {
+        cleanup_pages: pages,
+        ..limits
+    };
+    let db = after_release(|| ResidentDatabase::open_with_limits(path, limits)).unwrap();
+    assert!(matches!(
+        db.commit(&writes),
+        Err(ResidentError::WalPressure)
+    ));
+    assert_eq!(end(&db), start);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"old".to_vec())
+    );
+    drop(db);
+    let limits = ResidentLimits {
+        pinned_wal_bytes: wal,
+        ..limits
+    };
+    let db = after_release(|| ResidentDatabase::open_with_limits(path, limits)).unwrap();
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
+    let manifest = 128 + 32 + 16 + 2 * 32;
+    let required = manifest + 3 * Layout::Standard.image_bytes();
+    assert!(matches!(db.checkpoint_with_budget(required - 1),
+        Err(ResidentError::CopyPressure{required: bytes}) if bytes == required));
+    db.checkpoint_with_budget(required).unwrap();
+    // The unchanged chunks retain their old placements.
+    db.checkpoint_with_budget(manifest).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(vec![7; 4093])
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Budget {
     Owner,

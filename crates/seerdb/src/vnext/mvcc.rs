@@ -20,6 +20,7 @@ const OWNER_FROZEN: u8 = 2;
 const OWNER_ABORTED: u8 = 3;
 const VALUE_INLINE: u8 = 1;
 const VALUE_TOMBSTONE: u8 = 2;
+const VALUE_OVERFLOW: u8 = 3;
 const STATUS_SHARDS: usize = 64;
 
 /// Visibility owner stored with one current or undo record.
@@ -61,6 +62,9 @@ impl InstallIdentity {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum MvccValue {
     Inline(Vec<u8>),
+    /// The install identity addresses immutable pages. The inline length
+    /// word instead checks the identity and complete external value.
+    Overflow(u32),
     Tombstone,
 }
 
@@ -185,9 +189,14 @@ impl MvccRecord {
         };
         let (value_kind, value) = match &self.value {
             MvccValue::Inline(value) => (VALUE_INLINE, value.as_slice()),
+            MvccValue::Overflow(_) if install_txn == 0 => return Err(MvccCodecError::Malformed),
+            MvccValue::Overflow(_) => (VALUE_OVERFLOW, &[][..]),
             MvccValue::Tombstone => (VALUE_TOMBSTONE, &[][..]),
         };
-        let value_len = u32::try_from(value.len()).map_err(|_| MvccCodecError::ValueTooLarge)?;
+        let word = match self.value {
+            MvccValue::Overflow(checksum) => checksum,
+            _ => u32::try_from(value.len()).map_err(|_| MvccCodecError::ValueTooLarge)?,
+        };
         let total = RECORD_HEADER_SIZE
             .checked_add(value.len())
             .ok_or(MvccCodecError::ValueTooLarge)?;
@@ -201,7 +210,7 @@ impl MvccRecord {
         bytes.extend_from_slice(&self.undo_head.map_or(0, VersionId::get).to_le_bytes());
         bytes.extend_from_slice(&install_txn.to_le_bytes());
         bytes.extend_from_slice(&install_ordinal.to_le_bytes());
-        bytes.extend_from_slice(&value_len.to_le_bytes());
+        bytes.extend_from_slice(&word.to_le_bytes());
         bytes.extend_from_slice(value);
         Ok(bytes)
     }
@@ -249,17 +258,17 @@ impl MvccRecord {
                 install: identity.txn_id,
             });
         }
-        let value_len = read_u32(bytes, 36).ok_or(MvccCodecError::Malformed)? as usize;
-        let expected = RECORD_HEADER_SIZE
-            .checked_add(value_len)
-            .ok_or(MvccCodecError::Malformed)?;
-        if expected != bytes.len() {
-            return Err(MvccCodecError::Malformed);
-        }
+        let word = read_u32(bytes, 36).ok_or(MvccCodecError::Malformed)?;
+        let payload = &bytes[RECORD_HEADER_SIZE..];
         let value = match bytes[6] {
-            VALUE_INLINE => MvccValue::Inline(bytes[RECORD_HEADER_SIZE..].to_vec()),
-            VALUE_TOMBSTONE if value_len == 0 => MvccValue::Tombstone,
-            VALUE_TOMBSTONE => return Err(MvccCodecError::Malformed),
+            VALUE_INLINE if payload.len() == word as usize => MvccValue::Inline(payload.to_vec()),
+            VALUE_OVERFLOW if payload.is_empty() && install_identity.is_some() => {
+                MvccValue::Overflow(word)
+            }
+            VALUE_TOMBSTONE if payload.is_empty() && word == 0 => MvccValue::Tombstone,
+            VALUE_INLINE | VALUE_OVERFLOW | VALUE_TOMBSTONE => {
+                return Err(MvccCodecError::Malformed);
+            }
             _ => return Err(MvccCodecError::UnsupportedFormat),
         };
         Ok(Self {

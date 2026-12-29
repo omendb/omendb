@@ -5,6 +5,7 @@
 //! WAL and undo recycling requires exclusive writer ownership.
 
 mod group;
+pub(super) mod overflow;
 mod redo;
 mod spill;
 mod wait;
@@ -39,9 +40,9 @@ enum Layout {
 impl Layout {
     const fn magic(self) -> &'static [u8; 4] {
         match self {
-            Self::Standard => b"RDB9",
+            Self::Standard => b"RD10",
             #[cfg(test)]
-            Self::Tiny => b"T512",
+            Self::Tiny => b"T510",
         }
     }
 
@@ -149,8 +150,9 @@ pub enum ResidentError {
     Encode(#[from] LogEncodeError),
 }
 
-/// One inline write. Object IDs are 1..=32; None installs a tombstone.
-/// RDB9 permits up to 955 bytes of key and value combined.
+/// One write. Object IDs are 1..=32; None installs a tombstone.
+/// RD10 permits keys up to 955 bytes and values up to 64 KiB. Values
+/// exceeding the combined 955-byte inline budget use immutable pages.
 pub struct ResidentWrite<'a> {
     pub object: StorageObjectId,
     pub key: &'a [u8],
@@ -218,6 +220,7 @@ struct Preparation {
     reads: Option<ReadSet>,
     writes: u32,
     effects: Vec<write_set::PrivateEffect>,
+    chunks: usize,
     _slot: PreparationSlot,
 }
 
@@ -506,9 +509,18 @@ impl Core {
     ) -> Result<(), ResidentError> {
         let owner = TxnId::new(writer.last_owner);
         for key in writer.changed.drain(..) {
+            if overflow::is_chunk(key) {
+                continue;
+            }
             let page = self.buffer.pin(key)?;
-            let resolved =
-                BTreeObject::resolve_resident(key.page(), &page.read()?, owner, commit, prior_cut)?;
+            let resolved = BTreeObject::resolve_resident(
+                key.page(),
+                &page.read()?,
+                owner,
+                commit,
+                prior_cut,
+                |_| {},
+            )?;
             if let Some(bytes) = resolved {
                 page.write()?.copy_from_slice(&bytes);
             }
@@ -578,17 +590,25 @@ impl ResidentDatabase {
         for write in writes {
             objects |= 1 << slot(write.object)?;
             let len = write.value.map_or(0, <[u8]>::len);
-            if write.key.len() > page_bytes || len > page_bytes {
+            if write.key.len() > page_bytes || len > overflow::MAX_VALUE {
                 return Err(ResidentError::Limit);
             }
+            let len = if overflow::chunks(page_bytes, write.key, len) == 0 {
+                len
+            } else {
+                0
+            };
             let encoded = scratch
                 .get(..mvcc::RECORD_HEADER_SIZE + len)
                 .ok_or(BTreeError::EntryTooLarge)?;
             BTreeObject::check_inline(&self.core.buffer, write.key, encoded)?;
         }
+        let mut chunks = 0;
         let effects = write_set::final_indices(writes.iter().map(|w| (w.object, w.key)))
             .map(|index| {
                 let write = &writes[index];
+                chunks +=
+                    overflow::chunks(page_bytes, write.key, write.value.map_or(0, <[u8]>::len));
                 write_set::PrivateEffect {
                     object: write.object,
                     ordinal: index as u32,
@@ -600,6 +620,7 @@ impl ResidentDatabase {
         Ok(Preparation {
             reads: None,
             writes: objects,
+            chunks,
             effects,
             _slot: credit,
         })

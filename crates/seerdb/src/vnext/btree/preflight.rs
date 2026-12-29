@@ -9,6 +9,10 @@ use super::page_v4::{self, LeafEntryOwned, LeafValueOwned};
 use super::tree_v4::{BTreeError, BTreeObject};
 
 impl BTreeObject {
+    pub(crate) fn resident_inline_budget(page_size: usize) -> usize {
+        page_v4::inline_budget(page_size).saturating_sub(crate::vnext::mvcc::RECORD_HEADER_SIZE)
+    }
+
     /// Validate that one inline key/value can fit by itself in a leaf for this
     /// buffer pool's configured page size. No page, allocation ID, or tree state
     /// is mutated. Resident-only trees also require split and fence headroom.

@@ -24,7 +24,7 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RDB9 format logs installed page images and object
+checkpoint. The experimental RD10 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
@@ -201,16 +201,29 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RDB9 allows 128 installations per epoch including aborts, 32 objects, 32 inline
-writes per batch and 512 logical 4 KiB pages. The key and value together
-may occupy at most 955 bytes: a quarter of the 4,032 usable bytes, less
-the 12-byte slot, one-byte tag and 40-byte version header. This leaves
-room for a full high fence after splitting. Larger entries are refused
-before shared installation; there is no resident overflow path.
+RD10 allows 128 installations per epoch including aborts, 32 objects,
+32 writes per batch and 512 logical 4 KiB pages shared by trees and values.
+Keys may occupy up to 955 bytes and values up to 64 KiB. A combined
+key and value of at most 955 bytes fits inline: a quarter of the 4,032
+usable bytes, less the 12-byte slot, one-byte tag and 40-byte version
+header. This leaves room for a full high fence after splitting.
 
-Admission reserves new
-object roots plus one sibling per level (at most ten) and a new root per
-distinct effect. A smaller batch may fit after a refusal.
+Larger values use immutable overflow pages. The version header carries
+a distinct value tag and a checksum over the install identity and bytes.
+The installer ID and original write ordinal address the chunks in order;
+the first chunk starts with a four-byte length. Point and range reads
+resolve visibility before fetching the payload. A predecessor copied to
+undo still addresses the original pages.
+
+Chunks travel in the same installation as the leaf. Replay checks their
+ownership, order and completeness. The checkpoint appends explicit chunk
+keys and placements after the dense tree map. Ordinary checkpoints retain
+even unreachable chunks. Epoch handoff copies only those owned by surviving
+committed heads and rollback images. Older readers keep their own pool.
+
+Admission reserves all new chunks, new object roots, one sibling per
+level (at most ten) and a new root per distinct effect. A smaller batch
+may fit after a refusal.
 
 `create_with_limits` and `open_with_limits` accept per-open `ResidentLimits`.
 Admission checks three budgets before each member edits shared pages:
@@ -218,8 +231,9 @@ Admission checks three budgets before each member edits shared pages:
 - Owners remain charged until status retirement. With one slot, a joining
   writer gets `OwnerPressure` and can retry alone.
 - Cleanup reserves a path, a sibling per level and a promoted root per
-  effect, capped at the page limit. Folding the first member frees its
-  worklist for the second. A smaller batch can avoid `CleanupPressure`.
+  effect, plus all chunks in the capture list, capped at the page limit.
+  Folding the first member frees its worklist for the second. A smaller
+  batch can avoid `CleanupPressure`.
 - Pinned WAL includes bytes since the selected checkpoint's replay floor,
   the proposed directory and worst-case changed pages, and **all** pending
   outcomes. Aborting does not refund logged bytes. A successful checkpoint
@@ -232,7 +246,8 @@ installation gets a full directory and an outcome, including abort. Each
 effect can rewrite one leaf. Each split allocates a sibling and can rewrite
 one parent. Since page IDs are never freed within an epoch, charging two
 images per free page **once** covers all structural work, including new
-roots. The installer checks that bound before appending. A violation after
+roots. A chunk consumes one free page without rewriting any other chunk.
+The installer checks both bounds before appending. A violation after
 shared mutation fences the writer.
 
 Undo reserves one maximum frame and index entry per remaining effect

@@ -140,7 +140,12 @@ impl<'a> OrderedMvccInstaller<'a> {
         context: InstallContext,
     ) -> Result<PrepareEffectResult, OrderedMvccInstallError> {
         self.validate_call(tree, intents, effect, context)?;
-        let intended = intended_value(effect);
+        let intended = if self.resident_cuts.is_some() {
+            super::resident::overflow::reference(buffer.page_size(), effect)
+                .unwrap_or_else(|| intended_value(effect))
+        } else {
+            intended_value(effect)
+        };
         let identity = effect.install_identity();
 
         let (predecessor, undo_head, appended_undo) = match tree.lookup(buffer, effect.key())? {

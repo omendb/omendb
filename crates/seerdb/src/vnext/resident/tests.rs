@@ -3,6 +3,7 @@ mod group_flush;
 mod layout;
 mod recycle;
 pub(super) mod spill;
+mod values;
 
 use super::*;
 use std::fs;
@@ -34,7 +35,7 @@ fn reacquire(path: &Path) -> StoreDirectory {
 
 const PAGE_BYTES: usize = Layout::Standard.page_bytes();
 const CONFIG: SegmentedLogConfig = Layout::Standard.config();
-const MAX_VALUE: usize = 954; // 955 inline bytes less the one-byte key.
+const MAX_INLINE: usize = 954; // 955 inline bytes less the one-byte key.
 
 fn tiny(path: &Path) -> Result<ResidentDatabase, ResidentError> {
     ResidentDatabase::create_layout(path, ResidentLimits::default(), Layout::Tiny)
@@ -291,7 +292,7 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
     assert!(matches!(db.commit(&writes), Err(ResidentError::Busy)));
     drop(second);
     assert!(matches!(
-        db.commit(&[put(ROWS, b"r", &[1; MAX_VALUE + 1]), put(ROWS, b"r", b"ok")]),
+        db.commit(&[put(ROWS, &[1; 956], b""), put(ROWS, &[1; 956], b"ok")]),
         Err(ResidentError::Tree(BTreeError::EntryTooLarge))
     ));
     assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
@@ -513,7 +514,8 @@ fn unexpected_extra_page_fences_before_out_of_grant_append() {
             drop(page.write().unwrap());
         })
         .unwrap();
-    let write = [put(ROWS, b"r", b"bad")];
+    // Two legitimate new chunks must not enlarge the tree grant.
+    let write = [put(ROWS, b"r", &[2; 4093])];
     assert!(matches!(
         db.commit(&write),
         Err(ResidentError::Commit(OrderedCommitError::Fenced))
@@ -534,7 +536,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     let path = dir.path();
     let mut db = ResidentDatabase::create(path).unwrap();
     let batch = |db: &ResidentDatabase, n: u8| {
-        let value = [n; MAX_VALUE];
+        let value = [n; MAX_INLINE];
         let writes: Vec<_> = (1..=MAX_WRITES as u64)
             .map(|id| put(StorageObjectId::new(id), b"k", &value))
             .collect();
@@ -553,7 +555,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     let seed = wal();
     let header = history();
     let pair = Layout::Standard.install_bytes(MAX_WRITES) + redo::OUTCOME;
-    let frame = 28 + mvcc::RECORD_HEADER_SIZE as u64 + MAX_VALUE as u64;
+    let frame = 28 + mvcc::RECORD_HEADER_SIZE as u64 + MAX_INLINE as u64;
     for n in 1..=MAX_INSTALLS {
         if n == MAX_INSTALLS {
             db.checkpoint().unwrap();
@@ -586,7 +588,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
             db.snapshot()
                 .lookup(StorageObjectId::new(id), b"k")
                 .unwrap(),
-            Some(vec![MAX_INSTALLS as u8; MAX_VALUE])
+            Some(vec![MAX_INSTALLS as u8; MAX_INLINE])
         );
     }
     db.rotate(u64::MAX).unwrap();
@@ -594,7 +596,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     drop(db);
     assert_eq!(
         reopen(path).unwrap().snapshot().lookup(ROWS, b"k").unwrap(),
-        Some(vec![9; MAX_VALUE])
+        Some(vec![9; MAX_INLINE])
     );
 }
 
@@ -642,11 +644,8 @@ fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
     assert!(
-        db.commit(&[
-            put(ROWS, b"r", b"ok"),
-            put(INDEX, b"k", &[0; MAX_VALUE + 1])
-        ])
-        .is_err()
+        db.commit(&[put(ROWS, b"r", b"ok"), put(INDEX, &[0; 956], b"k")])
+            .is_err()
     );
     assert_eq!(db.snapshot().created_at(ROWS).unwrap(), None);
     assert_eq!(db.snapshot().cut().get(), 0);
@@ -803,7 +802,7 @@ impl LogDevice for CrashWal {
                 self.inner.append(bytes)?;
                 exit(42);
             }
-            "partial-outcome" | "wide-loser"
+            "partial-outcome" | "wide-loser" | "overflow-loser"
                 if matches!(
                     parse_log_prefix(bytes).0.as_slice(),
                     [LogRecord::ResidentOutcome { .. }]
@@ -907,6 +906,11 @@ fn crash_child() {
         assert_ne!(point, "seal", "expected an abort seal during recovery");
         db
     };
+    if point == "overflow-loser" {
+        db.commit(&[put(ROWS, b"r", &[5; 12345]), put(INDEX, b"lost", &[6; 955])])
+            .unwrap();
+        panic!("expected process loss during outcome");
+    }
     if point == "wide-loser" {
         db.commit(&[put(ROWS, b"r", b"x")]).unwrap();
         panic!("expected process loss during outcome");

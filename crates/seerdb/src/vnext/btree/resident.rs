@@ -14,6 +14,7 @@ impl BTreeObject {
         owner: TxnId,
         commit: Option<CommitSeq>,
         prior_cut: CommitSeq,
+        mut installed: impl FnMut(&MvccRecord),
     ) -> Result<Option<Vec<u8>>, BTreeError> {
         let bad = |reason| BTreeError::Corruption { page: id, reason };
         Self::rewrite_resident(id, bytes, |record| {
@@ -22,6 +23,7 @@ impl BTreeObject {
                 .ok_or_else(|| bad("missing install identity"))?;
             match record.owner() {
                 RecordOwner::Transaction(txn) if txn == owner => {
+                    installed(record);
                     let terminal = commit.map_or(RecordOwner::Aborted(owner), RecordOwner::Frozen);
                     Ok(Some(MvccRecord::with_install_identity(
                         terminal,
@@ -85,6 +87,7 @@ impl BTreeObject {
         cut: CommitSeq,
         last_owner: u64,
         undo: u64,
+        mut valid_value: impl FnMut(&MvccRecord) -> bool,
     ) -> Result<(), BTreeError> {
         let bound = self.metadata().next_page();
         let mut seen = HashSet::new();
@@ -162,6 +165,9 @@ impl BTreeObject {
                             RecordOwner::Aborted(_) => true,
                             RecordOwner::Transaction(_) => false,
                         };
+                        if !valid_value(&record) {
+                            return Err(bad("invalid resident version payload"));
+                        }
                         if !valid
                             || record
                                 .install_identity()

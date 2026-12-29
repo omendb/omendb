@@ -23,6 +23,38 @@ pub(super) fn paused_trim(
 }
 
 #[test]
+fn paused_version_reload_keeps_the_original_epoch_after_reclamation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = ResidentDatabase::create(dir.path()).unwrap();
+    db.commit(&[put(ROWS, b"r", &[8; 12288])]).unwrap();
+    let old = db.reader();
+    db.commit(&[put(ROWS, b"r", b"live")]).unwrap();
+    assert_eq!(db.trim_cache().unwrap(), 5);
+    // Warm the leaf only: the old cut must fault on an undo-owned chunk.
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"live".to_vec())
+    );
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let load = std::thread::spawn(move || {
+        PAUSE.set(Some((notify, paused)));
+        old.lookup(ROWS, b"r").unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    db.rotate(u64::MAX).unwrap();
+    assert_eq!(db.trim_cache().unwrap(), 1);
+    db.commit(&[put(ROWS, b"r", &[7; 12288])]).unwrap();
+    db.checkpoint().unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(load.join().unwrap(), Some(vec![8; 12288]));
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(vec![7; 12288])
+    );
+}
+
+#[test]
 fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

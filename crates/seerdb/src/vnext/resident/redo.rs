@@ -24,6 +24,8 @@ const _: () = assert!(Layout::Standard.wal_bytes() <= Lsn::MAX_OFFSET);
 // rewrite one parent. A new object root or promoted root also consumes
 // a page. Nothing frees page IDs within an epoch, even on abort, so
 // charge structural work against free pages only once across all slots.
+// An immutable overflow chunk consumes one of these IDs and never
+// rewrites a parent, so it fits the same bound.
 const fn image_bound(effects: usize, allocated: usize) -> usize {
     effects + 2 * allocated
 }
@@ -92,6 +94,7 @@ pub(super) fn capture(
     writer: &mut Writer,
     before: usize,
     effects: usize,
+    chunks: usize,
 ) -> Result<Vec<u8>, OrderedCommitError> {
     let mut out = db.layout.header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
@@ -112,7 +115,20 @@ pub(super) fn capture(
     // Work follows logical keys, not the lifetime of a frame. A spill
     // and reload between installation and capture cannot erase a delta.
     let after = db.buffer.capture_keys(&mut writer.changed)?;
-    if after < before || writer.changed.len() > image_bound(effects, after - before) {
+    // Do not let a new chunk hide an unrelated tree rewrite: replay
+    // charges structural growth to tree allocations alone.
+    let trees = writer
+        .changed
+        .partition_point(|key| !overflow::is_chunk(*key));
+    let versions = &writer.changed[trees..];
+    if versions.len() != chunks
+        || versions
+            .iter()
+            .any(|&key| overflow::identity(key).txn_id().get() != writer.last_owner)
+        || after < before + chunks
+        || trees == 0
+        || trees > image_bound(effects, after - before - chunks)
+    {
         // An installer invariant failed after shared mutation. The group
         // must fence rather than attempt an append outside its grant.
         return Err(OrderedCommitError::Fenced);
@@ -264,6 +280,7 @@ impl Replay {
         // Every predecessor must already be independent of the live table.
         for version in self.undo + 1..=undo {
             let record = history.get(VersionId::new(version))?;
+            self.check_value(&record, |_| true)?;
             if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
                 || !record
                     .install_identity()
@@ -302,30 +319,54 @@ impl Replay {
         if self.objects.len() as u64 != count || total > FRAMES as u64 || input.is_empty() {
             return Err(Invalid("missing object or invalid page count"));
         }
-        let allocated = (total as usize)
-            .checked_sub(self.pages.len())
-            .ok_or(Invalid("resident page count regressed"))?;
-        if input.len() as u64
-            > image_bound(MAX_WRITES, allocated) as u64 * self.layout.wal_image_bytes()
-        {
-            return Err(Invalid("installation exceeds structural WAL bound"));
-        }
+        // Tree pages precede sparse version pages. Each newly logged
+        // version page consumes an additional logical page, never a rewrite.
+        let previous_chunks = self.chunks().count();
+        let trees = total as usize;
+        let allocated = trees
+            .checked_sub(self.pages.len() - previous_chunks)
+            .ok_or(Invalid("resident tree page count regressed"))?;
+        let mut tree_images = 0;
+        let mut added = 0;
         let mut last = None;
+        let mut references = Vec::new();
         while !input.is_empty() {
             let id = StorageObjectId::new(number(&mut input)?);
             let page = PageId::new(number(&mut input)?);
             let key = PageKey::new(id, page);
-            let (_, meta) = self
-                .objects
-                .get(&id)
-                .ok_or(Invalid("unknown page object"))?;
-            if page >= meta.next_page() || last >= Some(key) {
-                return Err(Invalid("duplicate or out-of-range page"));
+            if last >= Some(key) {
+                return Err(Invalid("unordered page images"));
             }
             let bytes = input
                 .split_off(..self.layout.page_bytes())
                 .ok_or(Invalid("short image"))?;
-            let resolved = BTreeObject::resolve_resident(page, bytes, owner, commit, self.cut)?;
+            let resolved = if overflow::is_chunk(key) {
+                added += 1;
+                if trees + previous_chunks + added > FRAMES {
+                    return Err(Invalid("invalid version page count"));
+                }
+                if overflow::identity(key).txn_id() != owner {
+                    return Err(Invalid("foreign version page"));
+                }
+                None
+            } else {
+                tree_images += 1;
+                if tree_images > image_bound(MAX_WRITES, allocated) {
+                    return Err(Invalid("installation exceeds structural WAL bound"));
+                }
+                let (_, meta) = self
+                    .objects
+                    .get(&id)
+                    .ok_or(Invalid("unknown page object"))?;
+                if page >= meta.next_page() {
+                    return Err(Invalid("out-of-range page"));
+                }
+                BTreeObject::resolve_resident(page, bytes, owner, commit, self.cut, |record| {
+                    if matches!(record.value(), MvccValue::Overflow(_)) {
+                        references.push(record.clone());
+                    }
+                })?
+            };
             self.pages.insert(
                 key,
                 Image {
@@ -335,10 +376,43 @@ impl Replay {
             );
             last = Some(key);
         }
-        if self.pages.len() as u64 != total {
+        let mut required = std::collections::HashSet::new();
+        for record in &references {
+            self.check_value(record, |key| required.insert(key))?;
+        }
+        if required.len() != added {
+            return Err(Invalid("unclaimed version pages"));
+        }
+        if tree_images == 0 || self.pages.len() != trees + previous_chunks + added {
             return Err(Invalid("incomplete page set"));
         }
         self.undo = undo;
+        Ok(())
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = (&PageKey, &Image)> {
+        self.pages
+            .iter()
+            .rev()
+            .take_while(|(key, _)| overflow::is_chunk(**key))
+    }
+
+    fn check_value(
+        &self,
+        record: &MvccRecord,
+        mut visit: impl FnMut(PageKey) -> bool,
+    ) -> Result<(), ResidentError> {
+        if let MvccValue::Overflow(checksum) = record.value() {
+            overflow::decode(self.layout.page_bytes(), record, *checksum, |key, out| {
+                let bad = OrderedMvccReadError::InvalidOverflow;
+                if !visit(key) {
+                    return Err(bad);
+                }
+                let image = self.pages.get(&key).ok_or(bad)?;
+                out.extend_from_slice(&image.bytes);
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -357,7 +431,14 @@ impl Replay {
         for (&id, &(creator, meta)) in &self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;
             let created = (creator != 0).then_some(CommitSeq::new(creator));
-            tree.validate_resident(buffer, created, self.cut, self.last_owner, self.undo)?;
+            tree.validate_resident(
+                buffer,
+                created,
+                self.cut,
+                self.last_owner,
+                self.undo,
+                |record| self.check_value(record, |_| true).is_ok(),
+            )?;
             objects[slot(id)?]
                 .set(Object {
                     creator: AtomicU64::new(creator),

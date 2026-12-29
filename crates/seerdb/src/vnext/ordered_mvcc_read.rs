@@ -67,7 +67,7 @@ impl OrderedMvccRangeCursor {
             }
             for (key, lookup) in rows {
                 if let MvccLookup::Found(value) =
-                    resolver.resolve_lookup(lookup, self.reader, self.snapshot)?
+                    resolver.resolve_lookup(buffer, lookup, self.reader, self.snapshot)?
                 {
                     visible.push((key, value));
                 }
@@ -118,7 +118,7 @@ impl<'a> OrderedMvccReader<'a> {
         snapshot: CommitSeq,
     ) -> Result<MvccLookup, OrderedMvccReadError> {
         self.ensure_read_admission()?;
-        self.resolve_lookup(tree.lookup(buffer, key)?, reader, snapshot)
+        self.resolve_lookup(buffer, tree.lookup(buffer, key)?, reader, snapshot)
     }
 
     /// Create a resumable `[start, end)` cursor at one fixed logical snapshot.
@@ -140,6 +140,7 @@ impl<'a> OrderedMvccReader<'a> {
 
     fn resolve_lookup(
         &self,
+        buffer: &BufferPool,
         lookup: BTreeLookup,
         reader: Option<TxnId>,
         snapshot: CommitSeq,
@@ -153,11 +154,12 @@ impl<'a> OrderedMvccReader<'a> {
                 return Err(OrderedMvccReadError::UnexpectedRawTombstoneCurrent);
             }
         };
-        self.resolve(current, reader, snapshot)
+        self.resolve(buffer, current, reader, snapshot)
     }
 
     fn resolve(
         &self,
+        buffer: &BufferPool,
         mut record: MvccRecord,
         reader: Option<TxnId>,
         snapshot: CommitSeq,
@@ -169,6 +171,14 @@ impl<'a> OrderedMvccReader<'a> {
                 RecordVisibility::Visible => {
                     return Ok(match record.value() {
                         MvccValue::Inline(value) => MvccLookup::Found(value.clone()),
+                        MvccValue::Overflow(checksum) => {
+                            if !buffer.is_resident_only() {
+                                return Err(OrderedMvccReadError::InvalidOverflow);
+                            }
+                            MvccLookup::Found(super::resident::overflow::read(
+                                buffer, &record, *checksum,
+                            )?)
+                        }
                         MvccValue::Tombstone => MvccLookup::Deleted,
                     });
                 }
@@ -207,6 +217,8 @@ pub enum OrderedMvccReadError {
     NonDecreasingUndo { current: VersionId, next: VersionId },
     #[error("ordered MVCC current slot unexpectedly contains a blob pointer")]
     UnexpectedBlobCurrent,
+    #[error("missing or invalid version overflow")]
+    InvalidOverflow,
     #[error("ordered MVCC current slot unexpectedly contains a raw B-tree tombstone")]
     UnexpectedRawTombstoneCurrent,
 }

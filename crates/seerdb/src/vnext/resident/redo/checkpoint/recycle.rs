@@ -241,10 +241,47 @@ impl Replay {
     // Older readers continue to use their original epoch.
     fn detach_history(&mut self, undo: &UndoStore) -> Result<Vec<MvccRecord>, ResidentError> {
         let mut retained = Vec::new();
+        // Only a committed head or a retained rollback image can own
+        // immutable chunks in the successor. Packing drops neither.
+        let mut keep = std::collections::HashSet::new();
+        let mut retain_payload = |record: &MvccRecord| -> Result<(), ResidentError> {
+            if matches!(record.value(), MvccValue::Overflow(_)) {
+                let id = record
+                    .install_identity()
+                    .ok_or(Invalid("missing version identity"))?;
+                if !keep.insert(id) {
+                    return Err(Invalid("duplicate overflow owner"));
+                }
+            }
+            Ok(())
+        };
         for (key, image) in &mut self.pages {
+            image.location = None;
+            if overflow::is_chunk(*key) {
+                continue;
+            }
             let rewritten = BTreeObject::rewrite_resident(key.page(), &image.bytes, |record| {
+                if matches!(record.owner(), RecordOwner::Frozen(_)) {
+                    retain_payload(record)?;
+                }
+                // A loser is never visible. A same-width tombstone severs
+                // its payload dependency even if packing keeps this layout.
+                let loser = if matches!(record.owner(), RecordOwner::Aborted(_))
+                    && matches!(record.value(), MvccValue::Overflow(_))
+                {
+                    Some(MvccRecord::with_install_identity(
+                        record.owner(),
+                        record.undo_head(),
+                        record
+                            .install_identity()
+                            .ok_or(Invalid("missing version identity"))?,
+                        MvccValue::Tombstone,
+                    ))
+                } else {
+                    None
+                };
                 let Some(id) = record.undo_head() else {
-                    return Ok(None);
+                    return Ok(loser);
                 };
                 let mut head = None;
                 if let RecordOwner::Aborted(owner) = record.owner() {
@@ -262,18 +299,19 @@ impl Replay {
                         if retained.len() == self.layout.base_undo() {
                             return Err(Invalid("too many resident rollback images"));
                         }
+                        retain_payload(&prior)?;
                         retained.push(prior.with_undo_head(None));
                         head = Some(VersionId::new(retained.len() as u64));
                     }
                 }
-                Ok(Some(record.with_undo_head(head)))
+                Ok(Some(loser.as_ref().unwrap_or(record).with_undo_head(head)))
             })?;
             if let Some(bytes) = rewritten {
                 image.bytes = bytes;
             }
-            // Even unchanged images carry dependencies from the old epoch.
-            image.location = None;
         }
+        self.pages
+            .retain(|key, _| !overflow::is_chunk(*key) || keep.contains(&overflow::identity(*key)));
         self.undo = retained.len() as u64;
         Ok(retained)
     }
