@@ -6,7 +6,7 @@ mod checkpoint;
 use super::*;
 use crate::vnext::segment_log::SegmentReader;
 use ResidentError::Invalid;
-pub(super) use checkpoint::{checkpoint, epoch, initialize, recycle};
+pub(super) use checkpoint::{checkpoint, initialize, open_epoch, recycle};
 use std::collections::BTreeMap;
 
 // One WAL segment per epoch. Only a published checkpoint switches epochs.
@@ -73,20 +73,33 @@ pub(super) fn base(
         return Err(Invalid("oversized rollback prefix"));
     }
     let mut digest = 0;
-    for n in 1..=count {
-        let record = undo.get(VersionId::new(n))?;
-        let payload = record
-            .to_bytes()
-            .map_err(|_| Invalid("invalid rollback image"))?;
-        digest = crc32c::crc32c_append(digest, &payload);
-    }
-    let mut images = layout.header(undo.store());
+    undo.visit_prefix(count, &mut |_, payload, _| {
+        digest = crc32c::crc32c_append(digest, payload);
+        Ok(())
+    })?;
+    Ok(seed_record(
+        layout,
+        undo.store(),
+        start_owner,
+        count,
+        digest,
+    ))
+}
+
+fn seed_record(
+    layout: Layout,
+    store: StoreIncarnation,
+    start_owner: u64,
+    count: u64,
+    digest: u32,
+) -> LogRecord {
+    let mut images = layout.header(store);
     images.extend_from_slice(&count.to_le_bytes());
     images.extend_from_slice(&digest.to_le_bytes());
-    Ok(LogRecord::ResidentInstall {
+    LogRecord::ResidentInstall {
         owner: TxnId::new(start_owner),
         images,
-    })
+    }
 }
 
 pub(super) fn capture(
@@ -172,14 +185,6 @@ fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
 }
 
 impl Replay {
-    pub(super) fn read(
-        layout: Layout,
-        wal: &SegmentedFileLogDevice,
-        undo: &UndoStore,
-    ) -> Result<(Self, usize), ResidentError> {
-        checkpoint::recover(layout, wal, undo).map(|(state, floor, _)| (state, floor))
-    }
-
     // Pairs are adjacent. At a temporary boundary pin a crossing
     // installation from its first byte; only startup can declare a loser.
     fn advance(

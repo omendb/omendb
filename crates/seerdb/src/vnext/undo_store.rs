@@ -68,6 +68,11 @@ impl UndoLimits {
     }
 }
 
+// Visit only validated frames. The payload excludes both frame header and
+// checksum; the decoded record and the bytes always come from one read.
+pub(super) type Visitor<'a> =
+    dyn FnMut(VersionId, &[u8], &MvccRecord) -> Result<(), UndoStoreError> + 'a;
+
 struct UndoState {
     file: File,
     index: Vec<UndoFrame>,
@@ -176,7 +181,7 @@ impl UndoStore {
         sync_class: SyncClass,
         limits: Option<UndoLimits>,
     ) -> Result<Self, UndoStoreError> {
-        Self::open_epoch(store, sync_class, limits, 0)
+        Self::open_epoch(store, sync_class, limits, 0, &mut |_, _, _| Ok(()))
     }
 
     pub(super) fn open_epoch(
@@ -184,6 +189,7 @@ impl UndoStore {
         sync_class: SyncClass,
         limits: Option<UndoLimits>,
         epoch: u32,
+        visit: &mut Visitor<'_>,
     ) -> Result<Self, UndoStoreError> {
         let lease = Arc::new(store.claim(StoreComponent::Undo)?);
         let incarnation = lease.incarnation();
@@ -219,7 +225,7 @@ impl UndoStore {
             .into());
         }
 
-        let (index, end_offset) = scan_and_repair(&mut file, sync_class, limits)?;
+        let (index, end_offset) = scan_and_repair(&mut file, sync_class, limits, visit)?;
         sync_file_all(&file, sync_class).map_err(open_error)?;
         file.seek(SeekFrom::Start(end_offset)).map_err(open_error)?;
         let durable = u64::try_from(index.len()).map_err(|_| UndoStoreError::VersionIdExhausted)?;
@@ -318,6 +324,61 @@ impl UndoStore {
         });
         state.end_offset = end_offset;
         Ok(id)
+    }
+
+    // A live checkpoint must recheck the actual file, not a cached digest.
+    // Copy contiguous frames in bounded batches, then release the file lock
+    // before decoding, visiting external dependencies or reading more bytes.
+    // The selected prefix is immutable even while a writer appends to it.
+    pub(super) fn visit_prefix(
+        &self,
+        through: u64,
+        visit: &mut Visitor<'_>,
+    ) -> Result<(), UndoStoreError> {
+        const BYTES: usize = 64 * 1024;
+        if through > self.durable_version.load(Ordering::Acquire) {
+            return Err(UndoStoreError::MissingVersion(VersionId::new(through)));
+        }
+        let through = usize::try_from(through).map_err(|_| UndoStoreError::VersionIdExhausted)?;
+        let mut start = 0;
+        let mut bytes = Vec::new();
+        let mut lengths = Vec::new();
+        while start < through {
+            lengths.clear();
+            {
+                let mut state = self.state.lock().map_err(|_| UndoStoreError::Poisoned)?;
+                let frames = &state.index[start..through];
+                let offset = frames[0].offset;
+                let mut size = 0;
+                for frame in frames {
+                    if size + frame.length > BYTES {
+                        break;
+                    }
+                    size += frame.length;
+                    lengths.push(frame.length);
+                }
+                if size == 0 {
+                    return Err(UndoStoreError::RecordTooLarge);
+                }
+                bytes.resize(size, 0);
+                state
+                    .file
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| state.file.read_exact(&mut bytes))
+                    .map_err(|source| UndoStoreError::Io {
+                        operation: UndoIoOperation::Read,
+                        source,
+                    })?;
+            }
+            let mut rest = bytes.as_slice();
+            for &len in &lengths {
+                let (frame, next) = rest.split_at(len);
+                start += 1;
+                visit_frame(frame, VersionId::new(start as u64), visit)?;
+                rest = next;
+            }
+        }
+        Ok(())
     }
 
     /// Read and revalidate one complete before-image by ID.
@@ -524,6 +585,7 @@ fn scan_and_repair(
     file: &mut File,
     sync_class: SyncClass,
     limits: Option<UndoLimits>,
+    visit: &mut Visitor<'_>,
 ) -> Result<(Vec<UndoFrame>, u64), UndoStoreError> {
     let length = file.metadata().map_err(open_error)?.len();
     if limits.is_some_and(|limit| length > limit.bytes()) {
@@ -578,7 +640,7 @@ fn scan_and_repair(
         frame[..FRAME_HEADER_SIZE].copy_from_slice(&header);
         file.read_exact(&mut frame[FRAME_HEADER_SIZE..])
             .map_err(open_error)?;
-        validate_complete_frame(&frame, VersionId::new(raw_id))?;
+        visit_frame(&frame, VersionId::new(raw_id), visit)?;
         index.push(UndoFrame {
             offset,
             length: frame_len,
@@ -646,10 +708,26 @@ fn validate_header(header: &[u8]) -> Result<(), UndoStoreError> {
     Ok(())
 }
 
+fn visit_frame(frame: &[u8], id: VersionId, visit: &mut Visitor<'_>) -> Result<(), UndoStoreError> {
+    let record = validate_complete_frame(frame, id)?;
+    visit(
+        id,
+        &frame[FRAME_HEADER_SIZE..frame.len() - FRAME_CHECKSUM_SIZE],
+        &record,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FRAME_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn validate_complete_frame(
     frame: &[u8],
     expected_id: VersionId,
 ) -> Result<MvccRecord, UndoStoreError> {
+    #[cfg(test)]
+    FRAME_CHECKS.set(FRAME_CHECKS.get() + 1);
     if frame.len() < FRAME_HEADER_SIZE + FRAME_CHECKSUM_SIZE {
         return Err(UndoStoreError::Corruption("truncated complete undo frame"));
     }
@@ -714,6 +792,42 @@ mod tests {
 
     fn store_dir(directory: &Path) -> PathBuf {
         directory.join("undo.log")
+    }
+
+    #[test]
+    fn prefix_visit_releases_the_file_and_never_extends_its_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreDirectory::create(dir.path()).unwrap();
+        let undo = UndoStore::create(&store, SyncClass::KernelBarrier).unwrap();
+        let mut expected = Vec::new();
+        for n in 1..=150 {
+            let record = record(n, None, &vec![n as u8; 900 + n as usize % 50]);
+            undo.append(&record).unwrap();
+            expected.push(record);
+        }
+        assert!(matches!(
+            undo.visit_prefix(1, &mut |_, _, _| unreachable!()),
+            Err(UndoStoreError::MissingVersion(_))
+        ));
+        undo.sync_through(VersionId::new(150)).unwrap();
+        let mut seen = 0;
+        undo.visit_prefix(150, &mut |id, bytes, decoded| {
+            // No undo-state lock while the visitor runs. Change both the
+            // file position and the index before reading the next batch.
+            assert!(undo.state.try_lock().is_ok());
+            if seen == 0 {
+                let next = undo.append(&record(151, Some(150), b"later"))?;
+                undo.sync_through(next)?;
+            }
+            assert_eq!(decoded, &expected[seen]);
+            assert_eq!(bytes, expected[seen].to_bytes()?);
+            seen += 1;
+            assert_eq!(id.get(), seen as u64);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 150);
+        assert_eq!(undo.durable_version(), Some(VersionId::new(151)));
     }
 
     #[test]

@@ -296,6 +296,90 @@ fn interrupted_replacement_selects_old_or_complete_new_and_replays_suffix() {
 }
 
 #[test]
+fn rollback_seed_and_covered_overflow_share_one_frame_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, b"r", &[9; 5000])]).unwrap();
+    drop(db);
+    crash(path, "wide-loser");
+    let mut db = reopen(path).unwrap();
+    db.rotate(u64::MAX).unwrap();
+    assert_eq!(db.core.undo.durable_version(), Some(VersionId::new(1)));
+
+    // The selected undo prefix spans multiple batches. Only its first
+    // record belongs to the seed. The final overflow is no longer current.
+    for n in 0..75 {
+        db.commit(&[put(ROWS, b"s", &[n; MAX_INLINE])]).unwrap();
+    }
+    db.commit(&[put(ROWS, b"s", &[3; 8192])]).unwrap();
+    db.commit(&[put(ROWS, b"s", b"small")]).unwrap();
+    db.checkpoint().unwrap();
+    let count = db.core.undo.durable_version().unwrap().get() as usize;
+    assert_eq!(count, 77);
+    undo_store::FRAME_CHECKS.set(0);
+    db.checkpoint().unwrap();
+    assert_eq!(undo_store::FRAME_CHECKS.get(), count);
+    drop(db);
+    undo_store::FRAME_CHECKS.set(0);
+    let db = reopen(path).unwrap();
+    assert_eq!(undo_store::FRAME_CHECKS.get(), count);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(vec![9; 5000])
+    );
+
+    // Replace the final dependency with a well-framed but stale payload
+    // checksum. Neither a live checkpoint nor open can trust the index.
+    let undo = undo_store::epoch_path(path, 1);
+    let original = fs::read(&undo).unwrap();
+    let last = db.core.undo.get(VersionId::new(count as u64)).unwrap();
+    assert!(matches!(last.value(), MvccValue::Overflow(_)));
+    let payload = last.to_bytes().unwrap();
+    let mut altered = original.clone();
+    let crc = altered.len() - 4;
+    let start = crc - payload.len();
+    assert_eq!(&altered[start..crc], payload);
+    altered[crc - 1] ^= 1;
+    let checksum = crc32c::crc32c(&altered[start - 24..crc]);
+    altered[crc..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(&undo, &altered).unwrap();
+    let before = fs::read(path.join("resident.base")).unwrap();
+    let invalid = |error| {
+        matches!(
+            error,
+            ResidentError::Undo(UndoStoreError::Corruption(
+                "invalid checkpoint overflow dependency"
+            ))
+        )
+    };
+    assert!(invalid(db.checkpoint().unwrap_err()));
+    assert_eq!(fs::read(path.join("resident.base")).unwrap(), before);
+    drop(db);
+    assert!(invalid(reopen(path).err().unwrap()));
+    assert_eq!(fs::read(&undo).unwrap(), altered);
+    fs::write(&undo, original).unwrap();
+    let db = reopen(path).unwrap();
+    // A later undo frame depends on pages that exist only in the WAL.
+    // Opening must not check it against the older checkpoint map.
+    db.commit(&[put(ROWS, b"s", &[7; 9000])]).unwrap();
+    db.commit(&[put(ROWS, b"s", b"last")]).unwrap();
+    drop(db);
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"s").unwrap(),
+        Some(b"last".to_vec())
+    );
+    db.checkpoint().unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(vec![9; 5000])
+    );
+}
+
+#[test]
 fn missing_checkpoint_history_is_not_replaced_by_a_newer_tree() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();

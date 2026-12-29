@@ -8,8 +8,15 @@ pub(in crate::vnext::resident) fn recycle(
     store: &StoreDirectory,
     budget: u64,
 ) -> Result<CommitSeq, ResidentError> {
-    let (layout, wal, undo) = open_epoch(store)?;
-    let (mut state, _, arena) = recover(layout, &wal, &undo)?;
+    let (
+        wal,
+        Recovered {
+            mut state,
+            arena,
+            undo,
+            ..
+        },
+    ) = open_selected(store)?;
     validate_map(&state)?;
     if let Some(abort) = state.seal.take() {
         wal.reserve(OUTCOME)?;
@@ -65,7 +72,10 @@ impl ResidentDatabase {
         if self.retired.upgrade().is_some() {
             return Err(ResidentError::EpochPressure);
         }
-        let (state, _, arena) = recover(core.layout, wal, &core.undo)?;
+        let Recovered { state, arena, .. } = recover(core.layout, wal, |n, visit| {
+            core.undo.visit_prefix(n, visit)?;
+            Ok(&core.undo)
+        })?;
         if state.seal.is_some() || state.cut != cut || state.last_owner != last_owner {
             return Err(Invalid("live epoch disagrees with recovery"));
         }

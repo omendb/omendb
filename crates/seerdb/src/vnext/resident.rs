@@ -393,10 +393,8 @@ impl ResidentDatabase {
 
     pub fn open_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        let (layout, wal, undo) = open_epoch(&store)?;
-        let wal = Arc::new(wal);
-        let recovered = redo::Replay::read(layout, &wal, &undo)?;
-        Self::assemble(undo, wal, recovered, limits)
+        let (wal, undo, recovered) = redo::open_epoch(&store)?;
+        Self::assemble(undo, Arc::new(wal), recovered, limits)
     }
 
     /// Replace the selected WAL and undo files with a fresh epoch. Requires
@@ -474,16 +472,6 @@ impl ResidentDatabase {
             core,
         })
     }
-}
-
-fn open_epoch(
-    store: &StoreDirectory,
-) -> Result<(Layout, SegmentedFileLogDevice, UndoStore), ResidentError> {
-    let (layout, epoch) = redo::epoch(store)?;
-    let config = layout.config();
-    let wal = SegmentedFileLogDevice::open_resident(store, config, epoch, layout.max_frame())?;
-    let undo = UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch)?;
-    Ok((layout, wal, undo))
 }
 
 impl Core {

@@ -8,6 +8,7 @@ use super::*;
 use crate::vnext::segment_log::WAL_HEADER_BYTES;
 use images::Arena;
 pub(in crate::vnext::resident) use recycle::recycle;
+use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 
@@ -78,7 +79,14 @@ pub(in crate::vnext::resident) fn checkpoint(
     // sync. Stabilize the selected manifest before reusing any other slot.
     durable_fs::fsync_dir(wal.resident_directory())?;
     let mut arena = Arena::open(layout, wal)?;
-    let (mut state, floor, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
+    let selected = load_map(wal, &mut prefix, &mut arena)?;
+    selected.verify_history(|n, visit| undo.visit_prefix(n, visit))?;
+    let Selected {
+        mut state,
+        floor,
+        crossing,
+        ..
+    } = selected;
     let resume = state.advance(&mut prefix, floor, crossing, undo, false)?;
     validate_map(&state)?;
     wal.sync_through(lsn(wal, &prefix)?)?;
@@ -271,19 +279,40 @@ fn publish(dir: &Path) -> Result<(), ResidentError> {
     Ok(())
 }
 
-pub(super) fn recover(
+struct Recovered<U> {
+    state: Replay,
+    floor: usize,
+    arena: Arena,
+    undo: U,
+}
+
+// Startup opens and indexes undo while validating the selection. A live
+// rotation instead checks the existing handle through the selected cut.
+fn recover<U: Borrow<UndoStore>>(
     layout: Layout,
     wal: &SegmentedFileLogDevice,
-    undo: &UndoStore,
-) -> Result<(Replay, usize, Arena), ResidentError> {
+    history: impl FnOnce(u64, &mut undo_store::Visitor<'_>) -> Result<U, UndoStoreError>,
+) -> Result<Recovered<U>, ResidentError> {
     let mut prefix = wal.resident_prefix(layout.max_frame())?;
     let mut arena = Arena::open(layout, wal)?;
-    let (mut state, resume, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
+    let selected = load_map(wal, &mut prefix, &mut arena)?;
+    let undo = selected.verify_history(history)?;
+    let Selected {
+        mut state,
+        floor,
+        crossing,
+        ..
+    } = selected;
     // Recovery does not publish a new checkpoint; retain the selected floor.
-    state.advance(&mut prefix, resume, crossing, undo, true)?;
-    state.check_tail(undo)?;
+    state.advance(&mut prefix, floor, crossing, undo.borrow(), true)?;
+    state.check_tail(undo.borrow())?;
     wal.sync_through(lsn(wal, &prefix)?)?;
-    Ok((state, resume, arena))
+    Ok(Recovered {
+        state,
+        floor,
+        arena,
+        undo,
+    })
 }
 
 fn manifest(dir: &Path) -> Result<Vec<u8>, ResidentError> {
@@ -319,23 +348,79 @@ fn checked_payload(
     Ok((layout, input))
 }
 
-pub(in crate::vnext::resident) fn epoch(
+fn open_selected(
     store: &StoreDirectory,
-) -> Result<(Layout, u32), ResidentError> {
+) -> Result<(SegmentedFileLogDevice, Recovered<UndoStore>), ResidentError> {
     let bytes = manifest(store.directory())?;
     let (layout, mut input) = checked_payload(&bytes, store.incarnation())?;
     let epoch =
         u32::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint epoch"))?;
     Arena::verify_layout(store, layout)?;
-    Ok((layout, epoch))
+    let config = layout.config();
+    let wal = SegmentedFileLogDevice::open_resident(store, config, epoch, layout.max_frame())?;
+    let recovered = recover(layout, &wal, |_, visit| {
+        UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
+    })?;
+    Ok((wal, recovered))
+}
+
+pub(in crate::vnext::resident) fn open_epoch(
+    store: &StoreDirectory,
+) -> Result<(SegmentedFileLogDevice, UndoStore, (Replay, usize)), ResidentError> {
+    let (
+        wal,
+        Recovered {
+            state, floor, undo, ..
+        },
+    ) = open_selected(store)?;
+    Ok((wal, undo, (state, floor)))
+}
+
+struct Selected {
+    state: Replay,
+    floor: usize,
+    crossing: Option<LogRecord>,
+    rollback_digest: u32,
+}
+
+impl Selected {
+    // Hash only the inherited rollback records. Check every covered
+    // overflow reference, even if no current head needs it. The open scan
+    // can also see later frames: their pages arrive during WAL replay.
+    fn verify_history<T>(
+        &self,
+        scan: impl FnOnce(u64, &mut undo_store::Visitor<'_>) -> Result<T, UndoStoreError>,
+    ) -> Result<T, ResidentError> {
+        let state = &self.state;
+        let mut digest = 0;
+        let mut seen = 0;
+        let result = scan(state.undo, &mut |id, payload, record| {
+            if id.get() <= state.undo {
+                seen = id.get();
+                if seen <= state.start_undo {
+                    digest = crc32c::crc32c_append(digest, payload);
+                }
+                state.check_value(record, |_| true).map_err(|_| {
+                    UndoStoreError::Corruption("invalid checkpoint overflow dependency")
+                })?;
+            }
+            Ok(())
+        })?;
+        if seen != state.undo {
+            return Err(Invalid("invalid checkpoint bounds"));
+        }
+        if self.rollback_digest != digest {
+            return Err(Invalid("invalid checkpoint anchor"));
+        }
+        Ok(result)
+    }
 }
 
 fn load_map(
     wal: &SegmentedFileLogDevice,
     prefix: &mut SegmentReader,
-    undo: &UndoStore,
     arena: &mut Arena,
-) -> Result<(Replay, usize, Option<LogRecord>), ResidentError> {
+) -> Result<Selected, ResidentError> {
     let payload = manifest(wal.resident_directory())?;
     let (layout, mut input) = checked_payload(&payload, wal.store())?;
     if layout != arena.layout {
@@ -364,9 +449,25 @@ fn load_map(
     if end > prefix.end() {
         return Err(Invalid("missing checkpoint WAL prefix"));
     }
-    let seed = prefix.record()?;
+    // Check the fixed seed before retaining a possible crossing frame.
+    // Only the rollback digest needs the later history pass.
+    let rollback_digest = {
+        let seed = prefix.record()?;
+        let LogRecord::ResidentInstall { images, .. } = &seed else {
+            return Err(Invalid("invalid checkpoint anchor"));
+        };
+        let digest = u32::from_le_bytes(
+            *images
+                .last_chunk()
+                .ok_or(Invalid("short rollback digest"))?,
+        );
+        if seed != seed_record(layout, wal.store(), start_owner, start_undo, digest) {
+            return Err(Invalid("invalid checkpoint anchor"));
+        }
+        digest
+    };
     let first = prefix.position();
-    if seed != base(layout, undo, start_owner, start_undo)? || !(first..=end).contains(&resume) {
+    if !(first..=end).contains(&resume) {
         return Err(Invalid("invalid checkpoint anchor"));
     }
     let epoch = wal.resident_epoch();
@@ -382,7 +483,7 @@ fn load_map(
         || (epoch == 0 && start_undo != 0)
         || state.undo < start_undo
         || state.undo - start_undo > (state.last_owner - start_owner) * MAX_WRITES as u64
-        || state.undo > undo.durable_version().map_or(0, VersionId::get)
+        || start_undo > layout.base_undo() as u64
     {
         return Err(Invalid("invalid checkpoint bounds"));
     }
@@ -485,9 +586,11 @@ fn load_map(
     if count != 0 {
         return Err(Invalid("incomplete version pages"));
     }
-    for n in 1..=state.undo {
-        state.check_value(&undo.get(VersionId::new(n))?, |_| true)?;
-    }
     validate_map(&state)?;
-    Ok((state, resume, crossing))
+    Ok(Selected {
+        state,
+        floor: resume,
+        crossing,
+        rollback_digest,
+    })
 }

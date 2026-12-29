@@ -162,9 +162,8 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
     let wal = Arc::new(wal);
-    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let (synced, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     let device = Pause {
@@ -445,8 +444,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     drop(db);
     let store = reacquire(dir.path());
-    let (layout, wal, undo) = open_epoch(&store).unwrap();
-    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
     let device = Arc::new(RefuseOnce {
         wal,
         calls: Default::default(),
@@ -685,9 +683,8 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
     let wal = Arc::new(wal);
-    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let device = CancelAfterInstall {
         wal,
@@ -901,9 +898,8 @@ fn crash_child() {
         db
     } else {
         let store = reacquire(path);
-        let (layout, wal, undo) = open_epoch(&store).unwrap();
+        let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
         let wal = Arc::new(wal);
-        let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
         if point == "replay" {
             exit(42);
         }

@@ -60,6 +60,13 @@ selected map pins slots. A partial unselected image is disposable. Each
 reference binds the exact image checksum; restart also checks store, page,
 offset and WAL/undo coverage. Image sync precedes map publication.
 
+Open checks the rollback seed and covered overflow dependencies during
+the mandatory undo index scan. Later frames may need pages from WAL replay,
+so only the selected prefix is checked against the checkpoint map. Live
+checkpoint and rotation revalidate that prefix from the file in one pass,
+reading at most 64 KiB per lock acquisition and checking records after
+releasing the lock. Work still grows with the covered history.
+
 The compact map is rewritten in full. An ordinary checkpoint retains
 the epoch's WAL and undo and does not extend the installation budget.
 
