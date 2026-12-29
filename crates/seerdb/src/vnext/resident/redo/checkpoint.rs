@@ -263,7 +263,10 @@ fn load_map(
         || !(start_owner..=start_owner + MAX_INSTALLS).contains(&state.last_owner)
         || state.cut.get() > state.last_owner
         || count > OBJECTS as u64
-        || (count == 0) != (state.last_owner == 0)
+        // A compacted seed can discard every provisional object from
+        // an all-abort epoch, but must still advance the owner sequence.
+        || (count == 0 && (state.cut.get() != 0 || state.last_owner != start_owner || state.undo != 0))
+        || (count != 0 && state.last_owner == 0)
         || (resume == first) != (state.last_owner == start_owner)
         || (epoch == 0 && start_undo != 0)
         || state.undo < start_undo

@@ -55,8 +55,8 @@ the epoch's WAL and undo and does not extend the installation budget.
 exclusive directory lock it validates the selected state, seals a terminal
 loser if needed, and builds a new epoch. No snapshots survive the handoff.
 Frozen heads no longer need undo. For an aborted head, the new undo file
-keeps just its surviving predecessor, if any. This preserves page layout
-even when that predecessor is larger than the aborted value.
+keeps just its surviving predecessor, if any. This avoids enlarging the
+leaf entry when the predecessor is larger than the aborted value.
 
 An open writer can instead call `rotate(budget)` with exclusive mutable
 access. This pauses writes and refuses an outstanding worker request.
@@ -79,8 +79,17 @@ place before the manifest selects the new WAL and undo files. Only then
 can the old files be removed. An interruption may leave a neighbouring
 epoch; reopen follows only the selected manifest. Retrying a completed
 handoff without further installations finishes cleanup without rotating
-again. This needs temporary space for both generations and does not free
-logical pages or compact tree structure.
+again. This needs temporary space for both generations.
+
+Both handoffs repack validated trees in key order, building leaves and
+then parent levels with new dense page IDs. The old layout remains valid
+for its own readers. If the new separators would require more pages, that
+object keeps its original layout. Repacking drops aborted inserts without
+predecessors and can remove an entire provisional tree. It retains committed
+tombstones: point reads distinguish `Deleted` from `NotFound`. Repeated use
+of the same keys can recover split space, but deleting ever more distinct
+keys can still exhaust the page limit. Ordinary checkpoints never renumber
+pages.
 
 `checkpoint_with_budget` charges the full map and each replacement image,
 including writes to reused slots. `recycle_with_budget` charges all images

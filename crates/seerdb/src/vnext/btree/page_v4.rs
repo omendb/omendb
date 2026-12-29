@@ -617,9 +617,7 @@ pub(super) fn choose_leaf_split(entries: &[LeafEntryOwned]) -> Result<usize, Pag
 }
 
 pub(super) fn choose_internal_split(entries: &[InternalEntryOwned]) -> Result<usize, PageError> {
-    choose_split(entries.len(), |index| {
-        SLOT_SIZE + entries[index].key.len() + 8
-    })
+    choose_split(entries.len(), |index| separator_cost(&entries[index].key))
 }
 
 fn choose_split<F>(count: usize, mut cost: F) -> Result<usize, PageError>
@@ -662,10 +660,14 @@ pub(super) fn fits_resident_split(page_size: usize, entry: &LeafEntryOwned) -> b
 }
 
 pub(super) fn fits_resident_separator(page_size: usize, key: &[u8]) -> bool {
-    SLOT_SIZE + key.len() + 8 <= page_size.saturating_sub(HEADER_SIZE) / 4
+    separator_cost(key) <= page_size.saturating_sub(HEADER_SIZE) / 4
 }
 
-fn leaf_entry_cost(entry: &LeafEntryOwned) -> Result<usize, PageError> {
+pub(super) fn separator_cost(key: &[u8]) -> usize {
+    SLOT_SIZE + key.len() + 8
+}
+
+pub(super) fn leaf_entry_cost(entry: &LeafEntryOwned) -> Result<usize, PageError> {
     let payload = match &entry.value {
         LeafValueOwned::Inline(value) => value.len(),
         LeafValueOwned::Blob(_) => BLOB_SIZE,

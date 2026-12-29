@@ -118,6 +118,7 @@ fn build(
     let next = current.checked_add(1).ok_or(ResidentError::Limit)?;
     discard(dir, next)?;
     let retained = state.detach_history(undo)?;
+    state.pack()?;
     let history = undo_store::prefix_bytes(&retained)?;
     let successor = WAL_HEADER_BYTES as u64 + SEED_BYTES + history;
     let file = prepare(wal, &state, &arena, successor, budget)?;
@@ -179,9 +180,45 @@ fn discard(dir: &Path, epoch: u32) -> Result<(), ResidentError> {
 }
 
 impl Replay {
-    // A losing head may be smaller than its predecessor. Keep the original
-    // leaf shape and copy only its first surviving image into the new undo
-    // namespace. A frozen head needs no predecessor once all leases are gone.
+    // Reassign dense IDs only in the successor. A hidden object can
+    // disappear entirely; its next successful write will create it.
+    fn pack(&mut self) -> Result<(), ResidentError> {
+        for (&id, (creator, meta)) in &mut self.objects {
+            let key = |n| PageKey::new(id, PageId::new(n));
+            let count = meta.next_page().get() as usize;
+            let pages = (0..count).map(|n| self.pages[&key(n as u64)].bytes.as_slice());
+            let Some(packed) = BTreeObject::pack_resident(pages, PAGE_BYTES)? else {
+                continue;
+            };
+            if packed.is_empty() != (*creator == 0) {
+                return Err(Invalid(
+                    "resident creation disagrees with surviving records",
+                ));
+            }
+            let next = packed.len() as u64;
+            for n in next..meta.next_page().get() {
+                self.pages.remove(&key(n));
+            }
+            if next != 0 {
+                *meta = ObjectMetadata::new(PageId::new(next - 1), PageId::new(next));
+                for (n, bytes) in packed.into_iter().enumerate() {
+                    self.pages.insert(
+                        key(n as u64),
+                        Image {
+                            bytes,
+                            location: None,
+                        },
+                    );
+                }
+            }
+        }
+        self.objects.retain(|_, (creator, _)| *creator != 0);
+        Ok(())
+    }
+
+    // A losing head may be smaller than its predecessor. Preserve that
+    // bound and copy only its first surviving image to the new undo file.
+    // Older readers continue to use their original epoch.
     fn detach_history(&mut self, undo: &UndoStore) -> Result<Vec<MvccRecord>, ResidentError> {
         let mut links = Vec::new();
         for (key, image) in &mut self.pages {

@@ -6,6 +6,7 @@
 //! shared buffer/storage kernel.
 
 mod cursor_v4;
+mod pack;
 mod page_v4;
 mod preflight;
 mod resident;

@@ -97,6 +97,179 @@ fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
 }
 
 #[test]
+fn compacted_empty_epoch_preserves_only_the_cancelled_owner_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    drop(ResidentDatabase::create(path).unwrap());
+    crash(path, "partial-outcome");
+    crash(path, "recycle-renamed");
+    crash(path, "replay");
+    let db = reopen(path).unwrap();
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, 1);
+    assert!(db.core.objects.iter().all(|object| object.get().is_none()));
+    assert_eq!(db.checkpoint().unwrap().get(), 0);
+    seed(&db);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, 2);
+    assert_eq!(
+        db.snapshot().created_at(ROWS).unwrap(),
+        Some(CommitSeq::new(1))
+    );
+    update(&db);
+    drop(db);
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 2);
+}
+
+#[test]
+fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
+    let pages = |db: &ResidentDatabase| {
+        db.snapshot()
+            .object(ROWS)
+            .unwrap()
+            .unwrap()
+            .tree
+            .metadata()
+            .next_page()
+            .get()
+    };
+    for point in ["recycle-image", "recycle-synced", "recycle-renamed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        let keys: Vec<_> = (0..96u8).rev().map(|n| [n]).collect();
+        for chunk in keys.chunks(16) {
+            let writes: Vec<_> = chunk.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+            db.commit(&writes).unwrap();
+        }
+        db.checkpoint().unwrap();
+        db.commit(&[ResidentWrite {
+            object: ROWS,
+            key: &[42],
+            value: None,
+        }])
+        .unwrap();
+        let before = pages(&db);
+        let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
+        drop(db);
+        crash(path, point);
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        if point == "recycle-renamed" {
+            assert!(pages(&db) < before);
+        } else {
+            assert_eq!(pages(&db), before);
+        }
+        assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+        assert_eq!(
+            db.snapshot().lookup(ROWS, &[42]).unwrap(),
+            MvccLookup::Deleted
+        );
+        let original = pages(&db);
+        let extra: Vec<_> = (0..24u8).map(|n| [42, n]).collect();
+        let writes: Vec<_> = extra.iter().map(|key| put(ROWS, key, &[8; 48])).collect();
+        db.commit(&writes).unwrap();
+        assert!(pages(&db) > original);
+        let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
+        drop(db);
+        let db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+        assert_eq!(
+            db.snapshot().lookup(ROWS, &[42]).unwrap(),
+            MvccLookup::Deleted
+        );
+    }
+}
+
+#[test]
+fn rotation_repacks_sparse_levels_without_forgetting_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let keys: Vec<_> = (0..256u32)
+        .rev()
+        .map(|n| {
+            let mut key = n.to_be_bytes().to_vec();
+            key.resize(4 + n as usize % 25, 7);
+            key
+        })
+        .collect();
+    let pages = |db: &ResidentDatabase| {
+        db.snapshot()
+            .object(ROWS)
+            .unwrap()
+            .unwrap()
+            .tree
+            .metadata()
+            .next_page()
+            .get()
+    };
+    let mut compact = None;
+    for round in 0..3u8 {
+        for chunk in keys.chunks(8) {
+            let value = [round; 28];
+            let writes: Vec<_> = chunk.iter().map(|key| put(ROWS, key, &value)).collect();
+            db.commit(&writes).unwrap();
+        }
+        let old = db.reader();
+        let mut scan = old.range_batches(ROWS, &[], &[255]).unwrap();
+        let mut prior = scan.next().unwrap().unwrap();
+        for chunk in keys.chunks(8) {
+            let writes: Vec<_> = chunk
+                .iter()
+                .skip(1)
+                .map(|key| ResidentWrite {
+                    object: ROWS,
+                    key,
+                    value: None,
+                })
+                .collect();
+            db.commit(&writes).unwrap();
+        }
+        let before = pages(&db);
+        db.checkpoint().unwrap();
+        let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
+        assert_eq!(expected.len(), 32);
+        db.trim_cache().unwrap();
+        let Err(ResidentError::CopyPressure { required }) = db.rotate(0) else {
+            panic!("expected copy pressure")
+        };
+        assert_eq!(pages(&db), before);
+        db.rotate(required).unwrap();
+        assert!(pages(&db) < before);
+        let map = fs::metadata(path.join("resident.base")).unwrap().len();
+        let shape = (pages(&db), map);
+        assert_eq!(*compact.get_or_insert(shape), shape);
+        for batch in scan {
+            prior.extend(batch.unwrap());
+        }
+        assert_eq!(prior.len(), keys.len());
+        for ((key, value), original) in prior.iter().zip(keys.iter().rev()) {
+            assert_eq!(key, original);
+            assert_eq!(value, &[round; 28]);
+        }
+        drop(old);
+        assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+        drop(db);
+        crash(path, "replay");
+        db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+        for (i, key) in keys.iter().enumerate() {
+            let value = if i % 8 == 0 {
+                MvccLookup::Found(vec![round; 28])
+            } else {
+                MvccLookup::Deleted
+            };
+            assert_eq!(db.snapshot().lookup(ROWS, key).unwrap(), value);
+        }
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"absent").unwrap(),
+            MvccLookup::NotFound
+        );
+    }
+}
+
+#[test]
 fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

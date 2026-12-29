@@ -623,8 +623,8 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     assert!(final_meta.next_page() >= split.next_page());
     drop(db);
 
-    let db = reopen(dir.path()).unwrap();
-    let view = db.snapshot();
+    let mut db = reopen(dir.path()).unwrap();
+    let view = db.reader();
     assert_eq!(
         view.object(ROWS).unwrap().unwrap().tree.metadata(),
         final_meta
@@ -637,6 +637,25 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     for owner in 1..=3 {
         assert_eq!(db.core.statuses.status(TxnId::new(owner)).unwrap(), None);
     }
+    // A full epoch handoff, unlike checkpoint replay, has no remaining
+    // structural dependency on the cancelled batch's split or hidden tree.
+    assert_eq!(db.rotate(u64::MAX).unwrap().get(), 2);
+    assert_eq!(
+        db.snapshot()
+            .object(ROWS)
+            .unwrap()
+            .unwrap()
+            .tree
+            .metadata()
+            .next_page()
+            .get(),
+        1
+    );
+    assert!(db.core.objects[slot(INDEX).unwrap()].get().is_none());
+    assert_eq!(
+        db.snapshot().lookup(ROWS, &[1]).unwrap(),
+        MvccLookup::NotFound
+    );
     db.commit(&[put(INDEX, b"live", b"ok"), put(ROWS, &[0], b"updated")])
         .unwrap();
     assert_eq!(view.created_at(INDEX).unwrap(), None);
@@ -644,6 +663,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         view.lookup(ROWS, &[0]).unwrap(),
         MvccLookup::Found(b"seed".to_vec())
     );
+    drop(view);
     drop(db);
     let db = reopen(dir.path()).unwrap();
     assert_eq!(
