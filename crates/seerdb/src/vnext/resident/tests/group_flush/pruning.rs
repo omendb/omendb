@@ -124,7 +124,7 @@ fn suspended_scan_leased_after_installation_retains_old_membership() {
     let gap = db.snapshot();
     let mut absent = gap.range_batches(INDEX, &[80], &[81]).unwrap();
     for n in 5..=20u8 {
-        db.commit(&[put(INDEX, &[80], &[n]), put(INDEX, &[80, n], &[n; 48])])
+        db.commit(&[put(INDEX, &[80], &[n]), put(INDEX, &[80, n], &[n; 900])])
             .unwrap();
     }
     assert!(db.trim_cache().unwrap() > 1);

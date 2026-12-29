@@ -95,7 +95,7 @@ fn eviction_before_capture_keeps_split_destinations_and_predecessors() {
     update(&db);
     db.checkpoint().unwrap();
     let keys: Vec<_> = (0..28).map(|n| [b'x', n]).collect();
-    let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+    let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 900])).collect();
     db.commit(&writes).unwrap();
     assert!(db.trim_cache().unwrap() > 2);
     let rows = db.snapshot().range(ROWS, &[], &[255]).unwrap();

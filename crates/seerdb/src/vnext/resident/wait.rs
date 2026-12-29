@@ -58,7 +58,7 @@ impl<'a> ResidentWait<'a> {
         timeout: Duration,
     ) -> Result<ResidentRecheck<'a>, ResidentError> {
         slot(object)?;
-        if key.len() > PAGE_BYTES {
+        if key.len() > self.db.core.layout.page_bytes() {
             return Err(ResidentError::Limit);
         }
         let start = Instant::now();

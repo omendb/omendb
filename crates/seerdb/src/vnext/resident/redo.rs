@@ -10,23 +10,15 @@ pub(super) use checkpoint::{checkpoint, epoch, initialize, recycle};
 use std::collections::BTreeMap;
 
 // One WAL segment per epoch. Only a published checkpoint switches epochs.
-// RDB8 binds the selected WAL prefix with an independent SHA-256 digest.
-const FORMAT: &[u8] = b"RDB8";
 // The epoch seed carries a rollback count and digest. An installation
 // names an undo watermark, directory count and changed pages. Commit,
 // cancellation and recovery sealing use the same fixed-width outcome.
 const FRAME: u64 = crate::vnext::log::MIN_RECORD_BYTES as u64;
-const INSTALL_HEADER: u64 = FRAME + 8 + FORMAT.len() as u64 + 16;
+const HEADER_BYTES: usize = Layout::Standard.magic().len() + 16;
+const INSTALL_HEADER: u64 = FRAME + 8 + HEADER_BYTES as u64;
 pub(super) const OUTCOME: u64 = FRAME + 8 + 8 + 4;
-const IMAGE_BYTES: u64 = 16 + PAGE_BYTES as u64;
-pub(super) const fn install_bytes(pages: usize) -> u64 {
-    INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * IMAGE_BYTES
-}
 const SEED_BYTES: u64 = INSTALL_HEADER + 8 + 4;
-pub(super) const MAX_FRAME: u64 = install_bytes(FRAMES);
-pub(super) const WAL_BYTES: u64 =
-    crate::vnext::segment_log::WAL_HEADER_BYTES as u64 + SEED_BYTES + growth(MAX_INSTALLS, FRAMES);
-const _: () = assert!(WAL_BYTES <= Lsn::MAX_OFFSET);
+const _: () = assert!(Layout::Standard.wal_bytes() <= Lsn::MAX_OFFSET);
 
 // One existing leaf per effect. Each split adds a sibling and may
 // rewrite one parent. A new object root or promoted root also consumes
@@ -36,25 +28,46 @@ const fn image_bound(effects: usize, allocated: usize) -> usize {
     effects + 2 * allocated
 }
 
-pub(super) const fn growth(slots: u64, free_pages: usize) -> u64 {
-    let images = image_bound(slots as usize * MAX_WRITES, free_pages) as u64;
-    let all = slots * FRAMES as u64;
-    let pages = if images < all { images } else { all };
-    slots * (install_bytes(0) + OUTCOME) + pages * IMAGE_BYTES
-}
+impl Layout {
+    const fn wal_image_bytes(self) -> u64 {
+        16 + self.page_bytes() as u64
+    }
 
-fn header(store: StoreIncarnation) -> Vec<u8> {
-    [FORMAT, store.as_bytes()].concat()
+    pub(super) const fn install_bytes(self, pages: usize) -> u64 {
+        INSTALL_HEADER + 16 + OBJECTS as u64 * 32 + pages as u64 * self.wal_image_bytes()
+    }
+
+    pub(super) const fn max_frame(self) -> u64 {
+        self.install_bytes(FRAMES)
+    }
+
+    pub(super) const fn wal_bytes(self) -> u64 {
+        crate::vnext::segment_log::WAL_HEADER_BYTES as u64
+            + SEED_BYTES
+            + self.growth(MAX_INSTALLS, FRAMES)
+    }
+
+    pub(super) const fn growth(self, slots: u64, free_pages: usize) -> u64 {
+        let images = image_bound(slots as usize * MAX_WRITES, free_pages) as u64;
+        let all = slots * FRAMES as u64;
+        let pages = if images < all { images } else { all };
+        slots * (self.install_bytes(0) + OUTCOME) + pages * self.wal_image_bytes()
+    }
+
+    fn header(self, store: StoreIncarnation) -> Vec<u8> {
+        [self.magic().as_slice(), store.as_bytes()].concat()
+    }
 }
 
 // Bind the seed to the exact remapped rollback images. An abandoned
 // attempt can have the same epoch and valid frames but different bytes.
 pub(super) fn base(
+    layout: Layout,
     undo: &UndoStore,
     start_owner: u64,
     count: u64,
 ) -> Result<LogRecord, ResidentError> {
-    if count > BASE_UNDO as u64 {
+    if count > layout.base_undo() as u64 {
         return Err(Invalid("oversized rollback prefix"));
     }
     let mut digest = 0;
@@ -65,7 +78,7 @@ pub(super) fn base(
             .map_err(|_| Invalid("invalid rollback image"))?;
         digest = crc32c::crc32c_append(digest, &payload);
     }
-    let mut images = header(undo.store());
+    let mut images = layout.header(undo.store());
     images.extend_from_slice(&count.to_le_bytes());
     images.extend_from_slice(&digest.to_le_bytes());
     Ok(LogRecord::ResidentInstall {
@@ -80,7 +93,7 @@ pub(super) fn capture(
     before: usize,
     effects: usize,
 ) -> Result<Vec<u8>, OrderedCommitError> {
-    let mut out = header(db.undo.store());
+    let mut out = db.layout.header(db.undo.store());
     let objects = || db.objects.iter().filter_map(OnceLock::get);
     let undo = db.undo.durable_version().map_or(0, VersionId::get);
     out.extend_from_slice(&undo.to_le_bytes());
@@ -122,6 +135,7 @@ struct Image {
 
 #[derive(Default)]
 pub(super) struct Replay {
+    pub(super) layout: Layout,
     pub(super) cut: CommitSeq,
     undo: u64,
     objects: BTreeMap<StorageObjectId, (u64, ObjectMetadata)>,
@@ -143,10 +157,11 @@ fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
 
 impl Replay {
     pub(super) fn read(
+        layout: Layout,
         wal: &SegmentedFileLogDevice,
         undo: &UndoStore,
     ) -> Result<(Self, usize), ResidentError> {
-        checkpoint::recover(wal, undo).map(|(state, floor, _)| (state, floor))
+        checkpoint::recover(layout, wal, undo).map(|(state, floor, _)| (state, floor))
     }
 
     // Pairs are adjacent. At a temporary boundary pin a crossing
@@ -159,7 +174,7 @@ impl Replay {
         undo: &UndoStore,
         terminal: bool,
     ) -> Result<usize, ResidentError> {
-        let expected = header(undo.store());
+        let expected = self.layout.header(undo.store());
         while offset < wal.end() {
             let start = offset;
             // Apply the exact crossing frame checked against the anchor.
@@ -290,7 +305,9 @@ impl Replay {
         let allocated = (total as usize)
             .checked_sub(self.pages.len())
             .ok_or(Invalid("resident page count regressed"))?;
-        if input.len() as u64 > image_bound(MAX_WRITES, allocated) as u64 * IMAGE_BYTES {
+        if input.len() as u64
+            > image_bound(MAX_WRITES, allocated) as u64 * self.layout.wal_image_bytes()
+        {
             return Err(Invalid("installation exceeds structural WAL bound"));
         }
         let mut last = None;
@@ -306,7 +323,7 @@ impl Replay {
                 return Err(Invalid("duplicate or out-of-range page"));
             }
             let bytes = input
-                .split_off(..PAGE_BYTES)
+                .split_off(..self.layout.page_bytes())
                 .ok_or(Invalid("short image"))?;
             let resolved = BTreeObject::resolve_resident(page, bytes, owner, commit, self.cut)?;
             self.pages.insert(

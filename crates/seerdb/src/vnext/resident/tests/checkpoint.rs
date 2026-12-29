@@ -228,7 +228,7 @@ fn later_edits_do_not_enter_a_frozen_cut_or_wait_for_publication() {
         assert_eq!(db.trim_cache().unwrap(), 2);
         update(&db);
         let keys: Vec<_> = (0..24).map(|i| [b'x', i]).collect();
-        let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+        let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 900])).collect();
         db.commit(&writes).unwrap();
         assert!(db.trim_cache().unwrap() > 2);
         resume.send(()).unwrap();
@@ -495,7 +495,7 @@ fn impossible_frame_size_is_not_a_repairable_torn_tail() {
     };
     // Both headers are valid and both lengths fit in the segment. Only
     // the second could have been emitted by an admitted installation.
-    let max = redo::install_bytes(FRAMES) as usize;
+    let max = Layout::Standard.max_frame() as usize;
     bytes.extend(make_frame(max + 1));
     fs::write(&wal, &bytes).unwrap();
     assert!(

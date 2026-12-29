@@ -103,7 +103,7 @@ fn check(view: &ResidentSnapshot<'_>, leader: bool, follower: bool) {
     let mut rows = vec![(b"r".to_vec(), value.to_vec())];
     let mut index = vec![(value.to_vec(), b"r".to_vec())];
     if follower {
-        rows.extend((0..24).map(|i| (vec![b'x', i], vec![7; 48])));
+        rows.extend((0..24).map(|i| (vec![b'x', i], vec![7; 900])));
         index.push((b"x".to_vec(), b"batch".to_vec()));
     }
     assert_eq!(view.range(ROWS, &[], &[255]).unwrap(), rows);
@@ -133,8 +133,8 @@ fn paused_with_limits(
     mpsc::Sender<()>,
 ) {
     let store = reacquire(path);
-    let (wal, undo) = open_epoch(&store).unwrap();
-    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let (reached, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     let device = Arc::new(PausedWal {
@@ -213,7 +213,7 @@ pub(super) fn run(path: &Path, point: &str) {
                 return Some(db.commit(&[put(ROWS, b"r", b"conflict")]));
             }
             let keys: Vec<_> = (0..24).map(|i| [b'x', i]).collect();
-            let mut batch: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+            let mut batch: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 900])).collect();
             batch.push(put(INDEX, b"x", b"batch"));
             batch.push(put(CREATED, b"b", b"b"));
             if matches!(point, "group-staged" | "group-prefix") {

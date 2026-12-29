@@ -122,8 +122,10 @@ fn repeated_final_conflicts_retain_loser_splits_and_drain_cold_owners() {
         std::thread::scope(|scope| {
             let follower = scope.spawn(move || {
                 let keys: Vec<_> = (0..31).map(|n| [round, n]).collect();
-                let mut writes: Vec<_> =
-                    keys.iter().map(|key| put(CREATED, key, &[7; 48])).collect();
+                let mut writes: Vec<_> = keys
+                    .iter()
+                    .map(|key| put(CREATED, key, &[7; 900]))
+                    .collect();
                 writes.push(put(INDEX, b"old", b"loser"));
                 view.commit(&writes)
             });

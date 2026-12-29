@@ -1,6 +1,6 @@
 use super::*;
 
-const TWO_WRITES: u64 = redo::install_bytes(2 * ONE_PATH) + redo::OUTCOME;
+const TWO_WRITES: u64 = Layout::Standard.install_bytes(2 * ONE_PATH) + redo::OUTCOME;
 const ONE_PATH: usize = 2 * FRAMES.ilog2() as usize + 3;
 
 fn end(db: &ResidentDatabase) -> u64 {
@@ -124,7 +124,7 @@ fn folding_reuses_cleanup_space_but_abort_keeps_wal_debt() {
     // installation alone leaves enough WAL for another short write.
     let limits = ResidentLimits {
         cleanup_pages: ONE_PATH,
-        pinned_wal_bytes: pair + redo::install_bytes(ONE_PATH) + redo::OUTCOME,
+        pinned_wal_bytes: pair + Layout::Standard.install_bytes(ONE_PATH) + redo::OUTCOME,
         ..ResidentLimits::default()
     };
     let (db, device, wait, resume) = paused_with_limits(dir.path(), "fold", limits);

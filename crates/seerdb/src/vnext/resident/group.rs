@@ -179,10 +179,8 @@ impl Core {
         group.resolved = true;
         group.check_capacity(&writer, &prepared)?;
         let remaining = writer.epoch_limit - writer.last_owner;
-        writer
-            .reservation
-            .ensure(self.wal.as_ref(), &self.undo, remaining)?;
-        writer.reserve_checkpoint(self.wal.segment())?;
+        writer.reservation.ensure(self, remaining)?;
+        writer.reserve_checkpoint(self.layout, self.wal.segment())?;
         if cancelled() {
             return Err(ResidentError::Cancelled);
         }
@@ -277,7 +275,8 @@ impl<'a> Group<'a> {
         // but its outcome still needs a grant even if it will abort.
         let floor = db.replay_floor.load(Ordering::Acquire);
         let end = db.wal.segment().resident_end()?;
-        let pending = redo::install_bytes(pages) + (self.members.len() as u64 + 1) * redo::OUTCOME;
+        let pending =
+            db.layout.install_bytes(pages) + (self.members.len() as u64 + 1) * redo::OUTCOME;
         if end - floor + pending > limits.pinned_wal_bytes {
             return Err(ResidentError::WalPressure);
         }

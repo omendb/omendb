@@ -139,7 +139,7 @@ fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
         let db = ResidentDatabase::create(path).unwrap();
         let keys: Vec<_> = (0..96u8).rev().map(|n| [n]).collect();
         for chunk in keys.chunks(16) {
-            let writes: Vec<_> = chunk.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+            let writes: Vec<_> = chunk.iter().map(|key| put(ROWS, key, &[7; 900])).collect();
             db.commit(&writes).unwrap();
         }
         db.checkpoint().unwrap();
@@ -180,7 +180,7 @@ fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
         );
         let original = pages(&db);
         let extra: Vec<_> = (0..24u8).map(|n| [42, n]).collect();
-        let writes: Vec<_> = extra.iter().map(|key| put(ROWS, key, &[8; 48])).collect();
+        let writes: Vec<_> = extra.iter().map(|key| put(ROWS, key, &[8; 900])).collect();
         db.commit(&writes).unwrap();
         assert!(pages(&db) > original);
         let expected = db.snapshot().range(ROWS, &[], &[255]).unwrap();
@@ -195,7 +195,7 @@ fn interrupted_repack_selects_one_page_namespace_and_can_split_again() {
 fn distinct_deleted_keys_do_not_accumulate_across_epochs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let mut db = ResidentDatabase::create(path).unwrap();
+    let mut db = tiny(path).unwrap();
     let mut compact_size = None;
     // A 48-byte key plus the version header and slot allows at most
     // four tombstones per leaf. These disjoint batches exceed 512 pages

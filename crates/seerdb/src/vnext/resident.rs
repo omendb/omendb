@@ -21,23 +21,61 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const FRAMES: usize = 512;
-const PAGE_BYTES: usize = 512;
 const OBJECTS: usize = 32;
 const MAX_WRITES: usize = 32;
 const PREPARATION_SLOTS: usize = 2;
 const MAX_INSTALLS: u64 = 128;
-// A new epoch needs at most one preserved predecessor per physical head.
-const BASE_UNDO: usize = FRAMES * (PAGE_BYTES / mvcc::RECORD_HEADER_SIZE);
-// At most one before-image per input effect. Even a failed installation
-// owns its slot until recovery trims any unreferenced tail.
-const UNDO: undo_store::UndoLimits = undo_store::UndoLimits {
-    records: BASE_UNDO + MAX_INSTALLS as usize * MAX_WRITES,
-    payload: PAGE_BYTES / 4,
-};
-const CONFIG: SegmentedLogConfig = SegmentedLogConfig {
-    segment_bytes: redo::WAL_BYTES,
-    sync_class: SyncClass::KernelBarrier,
-};
+
+// The checkpoint and every installation name one immutable layout.
+// Tiny is a pressure fixture, never a second user-selectable format.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Layout {
+    #[default]
+    Standard,
+    #[cfg(test)]
+    Tiny,
+}
+
+impl Layout {
+    const fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Standard => b"RDB9",
+            #[cfg(test)]
+            Self::Tiny => b"T512",
+        }
+    }
+
+    const fn page_bytes(self) -> usize {
+        match self {
+            Self::Standard => 4096,
+            #[cfg(test)]
+            Self::Tiny => 512,
+        }
+    }
+
+    const fn image_bytes(self) -> u64 {
+        page_image::page_image_bytes(self.page_bytes() as u32).expect("fixed image size")
+    }
+
+    // A new epoch needs at most one rollback image per physical head.
+    const fn base_undo(self) -> usize {
+        FRAMES * (self.page_bytes() / mvcc::RECORD_HEADER_SIZE)
+    }
+
+    const fn undo(self) -> undo_store::UndoLimits {
+        undo_store::UndoLimits {
+            records: self.base_undo() + MAX_INSTALLS as usize * MAX_WRITES,
+            payload: self.page_bytes() / 4,
+        }
+    }
+
+    const fn config(self) -> SegmentedLogConfig {
+        SegmentedLogConfig {
+            segment_bytes: self.wal_bytes(),
+            sync_class: SyncClass::KernelBarrier,
+        }
+    }
+}
 
 /// Per-open admission ceilings, independent of the format's lifetime limits.
 /// Smaller budgets can refuse even one write. Recovery and checkpointing
@@ -58,7 +96,7 @@ impl Default for ResidentLimits {
         Self {
             owners: PREPARATION_SLOTS,
             cleanup_pages: FRAMES,
-            pinned_wal_bytes: redo::WAL_BYTES,
+            pinned_wal_bytes: Layout::Standard.wal_bytes(),
         }
     }
 }
@@ -112,6 +150,7 @@ pub enum ResidentError {
 }
 
 /// One inline write. Object IDs are 1..=32; None installs a tombstone.
+/// RDB9 permits up to 955 bytes of key and value combined.
 pub struct ResidentWrite<'a> {
     pub object: StorageObjectId,
     pub key: &'a [u8],
@@ -153,9 +192,9 @@ enum Reservation {
 }
 
 impl Reservation {
-    fn ensure(&mut self, wal: &dyn ResidentLog, undo: &UndoStore, slots: u64) -> io::Result<()> {
+    fn ensure(&mut self, core: &Core, slots: u64) -> io::Result<()> {
         if let Self::Wal { free_pages } = self {
-            wal.reserve(redo::growth(slots, *free_pages))?;
+            core.wal.reserve(core.layout.growth(slots, *free_pages))?;
             *self = Self::Undo;
         }
         if matches!(self, Self::Undo) {
@@ -163,9 +202,10 @@ impl Reservation {
             // materialized. A future effect appends at most one frame.
             let future = undo_store::UndoLimits {
                 records: slots as usize * MAX_WRITES,
-                payload: UNDO.payload,
+                payload: core.layout.undo().payload,
             };
-            undo.reserve_resident(future.records, future.frame_bytes())?;
+            core.undo
+                .reserve_resident(future.records, future.frame_bytes())?;
             *self = Self::Ready;
         }
         Ok(())
@@ -234,6 +274,7 @@ pub struct ResidentDatabase {
 }
 
 struct Core {
+    layout: Layout,
     limits: ResidentLimits,
     wal: Arc<dyn ResidentLog>,
     replay_floor: AtomicU64,
@@ -264,12 +305,21 @@ impl ResidentDatabase {
     }
 
     pub fn create_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
+        Self::create_layout(path, limits, Layout::Standard)
+    }
+
+    fn create_layout(
+        path: &Path,
+        limits: ResidentLimits,
+        layout: Layout,
+    ) -> Result<Self, ResidentError> {
         let store = StoreDirectory::create(path)?;
-        let undo = UndoStore::create(&store, CONFIG.sync_class)?;
-        let wal = Arc::new(SegmentedFileLogDevice::create(&store, CONFIG)?);
-        let base = redo::base(&undo, 0, 0)?.to_bytes()?;
+        let config = layout.config();
+        let undo = UndoStore::create(&store, config.sync_class)?;
+        let wal = Arc::new(SegmentedFileLogDevice::create(&store, config)?);
+        let base = redo::base(layout, &undo, 0, 0)?.to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
-        let initial = redo::initialize(&wal)?;
+        let initial = redo::initialize(layout, &wal)?;
         Self::assemble(undo, wal, initial, limits)
     }
 
@@ -317,9 +367,9 @@ impl ResidentDatabase {
 
     pub fn open_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        let (wal, undo) = open_epoch(&store)?;
+        let (layout, wal, undo) = open_epoch(&store)?;
         let wal = Arc::new(wal);
-        let recovered = redo::Replay::read(&wal, &undo)?;
+        let recovered = redo::Replay::read(layout, &wal, &undo)?;
         Self::assemble(undo, wal, recovered, limits)
     }
 
@@ -343,8 +393,9 @@ impl ResidentDatabase {
         (mut replay, floor): (redo::Replay, usize),
         limits: ResidentLimits,
     ) -> Result<Self, ResidentError> {
-        let spill = Arc::new(spill::Scratch::new(wal.segment()));
-        let buffer = BufferPool::spillable(FRAMES, PAGE_BYTES, spill)?;
+        let layout = replay.layout;
+        let spill = Arc::new(spill::Scratch::new(wal.segment(), layout));
+        let buffer = BufferPool::spillable(FRAMES, layout.page_bytes(), spill)?;
         let objects = std::array::from_fn(|_| OnceLock::new());
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
@@ -357,6 +408,7 @@ impl ResidentDatabase {
         }
         undo.trim_resident_tail(retained)?;
         let core = Arc::new(Core {
+            layout,
             limits,
             wal: wal.clone(),
             replay_floor: AtomicU64::new(floor as u64),
@@ -400,11 +452,12 @@ impl ResidentDatabase {
 
 fn open_epoch(
     store: &StoreDirectory,
-) -> Result<(SegmentedFileLogDevice, UndoStore), ResidentError> {
-    let epoch = redo::epoch(store)?;
-    let wal = SegmentedFileLogDevice::open_resident(store, CONFIG, epoch, redo::MAX_FRAME)?;
-    let undo = UndoStore::open_epoch(store, CONFIG.sync_class, Some(UNDO), epoch)?;
-    Ok((wal, undo))
+) -> Result<(Layout, SegmentedFileLogDevice, UndoStore), ResidentError> {
+    let (layout, epoch) = redo::epoch(store)?;
+    let config = layout.config();
+    let wal = SegmentedFileLogDevice::open_resident(store, config, epoch, layout.max_frame())?;
+    let undo = UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch)?;
+    Ok((layout, wal, undo))
 }
 
 impl Core {
@@ -519,12 +572,13 @@ impl ResidentDatabase {
         let credit = PreparationSlot(self.core.preparing.clone());
         // The envelope is fixed-width for every owner, ordinal and undo ID.
         // Validate even superseded inputs without inventing a provisional ID.
-        let scratch = [0u8; PAGE_BYTES];
+        let scratch = [0u8; Layout::Standard.page_bytes()];
+        let page_bytes = self.core.layout.page_bytes();
         let mut objects = 0;
         for write in writes {
             objects |= 1 << slot(write.object)?;
             let len = write.value.map_or(0, <[u8]>::len);
-            if write.key.len() > PAGE_BYTES || len > PAGE_BYTES {
+            if write.key.len() > page_bytes || len > page_bytes {
                 return Err(ResidentError::Limit);
             }
             let encoded = scratch

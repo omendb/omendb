@@ -15,7 +15,7 @@ const NAME: &str = "resident.base";
 const BUILD: &str = "resident.build";
 const RESERVE: &str = "resident.reserve";
 // Store header, nine u64 fields, SHA-256 WAL anchor and manifest CRC.
-const FIXED: usize = FORMAT.len() + 16 + 9 * 8 + 32 + 4;
+const FIXED: usize = HEADER_BYTES + 9 * 8 + 32 + 4;
 const LIMIT: usize = FIXED + OBJECTS * 32 + FRAMES * 16;
 
 fn coverage(
@@ -36,8 +36,11 @@ fn lsn(wal: &SegmentedFileLogDevice, prefix: &SegmentReader) -> Result<Lsn, Resi
         .ok_or(Invalid("invalid checkpoint position"))
 }
 
-fn seed_prefix(wal: &SegmentedFileLogDevice) -> Result<SegmentReader, ResidentError> {
-    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
+fn seed_prefix(
+    layout: Layout,
+    wal: &SegmentedFileLogDevice,
+) -> Result<SegmentReader, ResidentError> {
+    let mut prefix = wal.resident_prefix(layout.max_frame())?;
     if prefix.end() != WAL_HEADER_BYTES + SEED_BYTES as usize {
         return Err(Invalid("invalid seed length"));
     }
@@ -46,11 +49,15 @@ fn seed_prefix(wal: &SegmentedFileLogDevice) -> Result<SegmentReader, ResidentEr
 }
 
 pub(in crate::vnext::resident) fn initialize(
+    layout: Layout,
     wal: &SegmentedFileLogDevice,
 ) -> Result<(Replay, usize), ResidentError> {
-    let prefix = seed_prefix(wal)?;
-    let mut arena = Arena::create(wal)?;
-    let state = Replay::default();
+    let prefix = seed_prefix(layout, wal)?;
+    let mut arena = Arena::create(layout, wal)?;
+    let state = Replay {
+        layout,
+        ..Replay::default()
+    };
     let build = fresh(wal.resident_directory(), BUILD, manifest_bytes(&state))?;
     stage_map(wal, &state, &prefix, prefix.end(), &mut arena, build)?;
     publish(wal.resident_directory())?;
@@ -61,15 +68,16 @@ pub(in crate::vnext::resident) fn checkpoint(
     core: &Core,
     budget: u64,
 ) -> Result<(CommitSeq, usize), ResidentError> {
+    let layout = core.layout;
     let wal = core.wal.segment();
     let undo = &core.undo;
-    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
+    let mut prefix = wal.resident_prefix(layout.max_frame())?;
     #[cfg(test)]
     tests::checkpoint::stage("captured");
     // A prior rename may have succeeded without a confirmed directory
     // sync. Stabilize the selected manifest before reusing any other slot.
     durable_fs::fsync_dir(wal.resident_directory())?;
-    let mut arena = Arena::open(wal)?;
+    let mut arena = Arena::open(layout, wal)?;
     let (mut state, floor, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
     let resume = state.advance(&mut prefix, floor, crossing, undo, false)?;
     validate_map(&state)?;
@@ -84,7 +92,7 @@ pub(in crate::vnext::resident) fn checkpoint(
 }
 
 fn validate_map(state: &Replay) -> Result<(), ResidentError> {
-    let buffer = BufferPool::resident(FRAMES, PAGE_BYTES)?;
+    let buffer = BufferPool::resident(FRAMES, state.layout.page_bytes())?;
     let objects = std::array::from_fn(|_| OnceLock::new());
     state.install(&buffer, &objects)?;
     Ok(())
@@ -113,7 +121,7 @@ fn check_budget(state: &Replay, successor: u64, budget: u64) -> Result<(), Resid
         .values()
         .filter(|page| page.location.is_none())
         .count();
-    let required = manifest_bytes(state) + copies as u64 * images::SIZE + successor;
+    let required = manifest_bytes(state) + copies as u64 * state.layout.image_bytes() + successor;
     if required > budget {
         return Err(ResidentError::CopyPressure { required });
     }
@@ -138,10 +146,11 @@ impl Writer {
     // members including a cancelled leader.
     pub(in crate::vnext::resident) fn reserve_checkpoint(
         &mut self,
+        layout: Layout,
         wal: &SegmentedFileLogDevice,
     ) -> Result<(), ResidentError> {
         if self.checkpoint_reserve.is_none() {
-            Arena::open(wal)?.reserve_all()?;
+            Arena::open(layout, wal)?.reserve_all()?;
             self.checkpoint_reserve = Some(fresh(wal.resident_directory(), RESERVE, LIMIT as u64)?);
         }
         Ok(())
@@ -197,7 +206,7 @@ fn stage_map(
         return Err(Invalid("incomplete checkpoint checksum"));
     }
     let dependencies = coverage(wal, resume, state.undo)?;
-    let mut out = header(wal.store());
+    let mut out = state.layout.header(wal.store());
     for field in [
         wal.resident_epoch(),
         state.start_owner,
@@ -251,11 +260,12 @@ fn publish(dir: &Path) -> Result<(), ResidentError> {
 }
 
 pub(super) fn recover(
+    layout: Layout,
     wal: &SegmentedFileLogDevice,
     undo: &UndoStore,
 ) -> Result<(Replay, usize, Arena), ResidentError> {
-    let mut prefix = wal.resident_prefix(MAX_FRAME)?;
-    let mut arena = Arena::open(wal)?;
+    let mut prefix = wal.resident_prefix(layout.max_frame())?;
+    let mut arena = Arena::open(layout, wal)?;
     let (mut state, resume, crossing) = load_map(wal, &mut prefix, undo, &mut arena)?;
     // Recovery does not publish a new checkpoint; retain the selected floor.
     state.advance(&mut prefix, resume, crossing, undo, true)?;
@@ -280,16 +290,32 @@ fn manifest(dir: &Path) -> Result<Vec<u8>, ResidentError> {
     Ok(payload)
 }
 
-fn checked_payload(payload: &[u8], store: StoreIncarnation) -> Result<&[u8], ResidentError> {
-    payload
-        .strip_prefix(header(store).as_slice())
-        .ok_or(Invalid("wrong checkpoint store or format"))
+fn checked_payload(
+    payload: &[u8],
+    store: StoreIncarnation,
+) -> Result<(Layout, &[u8]), ResidentError> {
+    let bad = Invalid("wrong checkpoint store or format");
+    let layout = match payload.get(..4) {
+        Some(magic) if magic == Layout::Standard.magic() => Layout::Standard,
+        #[cfg(test)]
+        Some(magic) if magic == Layout::Tiny.magic() => Layout::Tiny,
+        _ => return Err(bad),
+    };
+    let input = payload
+        .strip_prefix(layout.header(store).as_slice())
+        .ok_or(bad)?;
+    Ok((layout, input))
 }
 
-pub(in crate::vnext::resident) fn epoch(store: &StoreDirectory) -> Result<u32, ResidentError> {
+pub(in crate::vnext::resident) fn epoch(
+    store: &StoreDirectory,
+) -> Result<(Layout, u32), ResidentError> {
     let bytes = manifest(store.directory())?;
-    let mut input = checked_payload(&bytes, store.incarnation())?;
-    u32::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint epoch"))
+    let (layout, mut input) = checked_payload(&bytes, store.incarnation())?;
+    let epoch =
+        u32::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint epoch"))?;
+    Arena::verify_layout(store, layout)?;
+    Ok((layout, epoch))
 }
 
 fn load_map(
@@ -299,7 +325,10 @@ fn load_map(
     arena: &mut Arena,
 ) -> Result<(Replay, usize, Option<LogRecord>), ResidentError> {
     let payload = manifest(wal.resident_directory())?;
-    let mut input = checked_payload(&payload, wal.store())?;
+    let (layout, mut input) = checked_payload(&payload, wal.store())?;
+    if layout != arena.layout {
+        return Err(Invalid("checkpoint layout changed"));
+    }
     if number(&mut input)? != wal.resident_epoch() {
         return Err(Invalid("wrong checkpoint epoch"));
     }
@@ -310,6 +339,7 @@ fn load_map(
     let resume =
         usize::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint floor"))?;
     let mut state = Replay {
+        layout,
         start_owner,
         start_undo,
         last_owner: number(&mut input)?,
@@ -324,7 +354,7 @@ fn load_map(
     }
     let seed = prefix.record()?;
     let first = prefix.position();
-    if seed != base(undo, start_owner, start_undo)? || !(first..=end).contains(&resume) {
+    if seed != base(layout, undo, start_owner, start_undo)? || !(first..=end).contains(&resume) {
         return Err(Invalid("invalid checkpoint anchor"));
     }
     let epoch = wal.resident_epoch();

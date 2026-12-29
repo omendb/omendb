@@ -8,9 +8,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-const SIZE: u64 = page_image::page_image_bytes(PAGE_BYTES as u32).expect("fixed image size");
-
 pub(super) struct Scratch {
+    layout: Layout,
     path: PathBuf,
     store: StoreIncarnation,
     state: Mutex<State>,
@@ -22,8 +21,9 @@ struct State {
 }
 
 impl Scratch {
-    pub(super) fn new(wal: &SegmentedFileLogDevice) -> Self {
+    pub(super) fn new(wal: &SegmentedFileLogDevice, layout: Layout) -> Self {
         Self {
+            layout,
             path: wal.resident_directory().join("resident.spill"),
             store: wal.store(),
             state: Mutex::new(State {
@@ -60,12 +60,13 @@ impl PageIo for Scratch {
             .as_mut()
             .ok_or_else(|| io::Error::other("missing spill file"))?;
         file.seek(SeekFrom::Start(location.offset()))?;
-        let mut frame = [0; SIZE as usize];
+        let mut frame = vec![0; self.layout.image_bytes() as usize];
         file.read_exact(&mut frame)?;
         #[cfg(test)]
         tests::spill::after_io();
-        let (meta, bytes) = page_image::decode_image(&frame, self.store, PAGE_BYTES as u32)
-            .map_err(io::Error::other)?;
+        let (meta, bytes) =
+            page_image::decode_image(&frame, self.store, self.layout.page_bytes() as u32)
+                .map_err(io::Error::other)?;
         if meta.key() != key || meta.location() != location || bytes.len() != destination.len() {
             return Err(io::Error::other("wrong spill image"));
         }
@@ -81,7 +82,8 @@ impl PageIo for Scratch {
         let offset = match state.locations.get(&key) {
             Some(location) => location.offset(),
             None if state.locations.len() < FRAMES => {
-                page_image::IMAGE_FILE_HEADER_SIZE as u64 + SIZE * state.locations.len() as u64
+                page_image::IMAGE_FILE_HEADER_SIZE as u64
+                    + self.layout.image_bytes() * state.locations.len() as u64
             }
             None => return Err(io::Error::other("spill grant exhausted")),
         };
@@ -91,13 +93,14 @@ impl PageIo for Scratch {
             self.store,
             key,
             offset,
-            PAGE_BYTES as u32,
+            self.layout.page_bytes() as u32,
             PageDependencies::none(),
             source,
         )
         .map_err(io::Error::other)?;
-        let (meta, _) = page_image::decode_image(&frame, self.store, PAGE_BYTES as u32)
-            .map_err(io::Error::other)?;
+        let (meta, _) =
+            page_image::decode_image(&frame, self.store, self.layout.page_bytes() as u32)
+                .map_err(io::Error::other)?;
         if state.file.is_none() {
             state.file = Some(self.create()?);
         }

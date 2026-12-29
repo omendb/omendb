@@ -8,8 +8,8 @@ pub(in crate::vnext::resident) fn recycle(
     store: &StoreDirectory,
     budget: u64,
 ) -> Result<CommitSeq, ResidentError> {
-    let (wal, undo) = open_epoch(store)?;
-    let (mut state, _, arena) = recover(&wal, &undo)?;
+    let (layout, wal, undo) = open_epoch(store)?;
+    let (mut state, _, arena) = recover(layout, &wal, &undo)?;
     validate_map(&state)?;
     if let Some(abort) = state.seal.take() {
         wal.reserve(OUTCOME)?;
@@ -64,7 +64,7 @@ impl ResidentDatabase {
         if self.retired.upgrade().is_some() {
             return Err(ResidentError::EpochPressure);
         }
-        let (state, _, arena) = recover(wal, &core.undo)?;
+        let (state, _, arena) = recover(core.layout, wal, &core.undo)?;
         if state.seal.is_some() || state.cut != cut || state.last_owner != last_owner {
             return Err(Invalid("live epoch disagrees with recovery"));
         }
@@ -156,9 +156,9 @@ fn build(
     tests::checkpoint::stage("history");
     state.start_owner = state.last_owner;
     state.start_undo = state.undo;
-    let seed = base(&undo, state.start_owner, state.start_undo)?.to_bytes()?;
+    let seed = base(state.layout, &undo, state.start_owner, state.start_undo)?.to_bytes()?;
     wal.sync_through(wal.append(&seed)?)?;
-    let prefix = seed_prefix(&wal)?;
+    let prefix = seed_prefix(state.layout, &wal)?;
     #[cfg(test)]
     tests::checkpoint::stage("segment");
     validate_map(&state)?;
@@ -205,7 +205,9 @@ impl Replay {
             let key = |n| PageKey::new(id, PageId::new(n));
             let count = meta.next_page().get() as usize;
             let pages = (0..count).map(|n| self.pages[&key(n as u64)].bytes.as_slice());
-            let Some(packed) = BTreeObject::pack_resident(pages, PAGE_BYTES, *creator != 0)? else {
+            let Some(packed) =
+                BTreeObject::pack_resident(pages, self.layout.page_bytes(), *creator != 0)?
+            else {
                 continue;
             };
             if packed.is_empty() != (*creator == 0) {
@@ -257,7 +259,7 @@ impl Replay {
                     // A rolled-back reinsert over a deletion is absent.
                     // Never follow the deletion's link to an older value.
                     if !matches!(prior.value(), MvccValue::Tombstone) {
-                        if retained.len() == BASE_UNDO {
+                        if retained.len() == self.layout.base_undo() {
                             return Err(Invalid("too many resident rollback images"));
                         }
                         retained.push(prior.with_undo_head(None));

@@ -1,5 +1,6 @@
 pub(super) mod checkpoint;
 mod group_flush;
+mod layout;
 mod recycle;
 pub(super) mod spill;
 
@@ -29,6 +30,14 @@ fn reopen(path: &Path) -> Result<ResidentDatabase, ResidentError> {
 
 fn reacquire(path: &Path) -> StoreDirectory {
     after_release(|| StoreDirectory::open(path, None).map_err(ResidentError::from)).unwrap()
+}
+
+const PAGE_BYTES: usize = Layout::Standard.page_bytes();
+const CONFIG: SegmentedLogConfig = Layout::Standard.config();
+const MAX_VALUE: usize = 954; // 955 inline bytes less the one-byte key.
+
+fn tiny(path: &Path) -> Result<ResidentDatabase, ResidentError> {
+    ResidentDatabase::create_layout(path, ResidentLimits::default(), Layout::Tiny)
 }
 
 const ROWS: StorageObjectId = StorageObjectId::new(1);
@@ -79,7 +88,7 @@ fn split_images_restore_exact_allocation_and_continue_after_two_reopens() {
     ));
     let keys: Vec<_> = (0u32..256).map(u32::to_be_bytes).collect();
     for chunk in keys.chunks(32) {
-        let writes: Vec<_> = chunk.iter().map(|k| put(ROWS, k, &[42; 48])).collect();
+        let writes: Vec<_> = chunk.iter().map(|k| put(ROWS, k, &[42; 900])).collect();
         db.commit(&writes).unwrap();
     }
     let before = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
@@ -151,9 +160,9 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
-    let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
-    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let wal = Arc::new(wal);
+    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let (synced, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     let device = Pause {
@@ -282,7 +291,7 @@ fn private_credits_return_on_refusal_cancellation_and_unwind() {
     assert!(matches!(db.commit(&writes), Err(ResidentError::Busy)));
     drop(second);
     assert!(matches!(
-        db.commit(&[put(ROWS, b"r", &[1; 59]), put(ROWS, b"r", b"ok")]),
+        db.commit(&[put(ROWS, b"r", &[1; MAX_VALUE + 1]), put(ROWS, b"r", b"ok")]),
         Err(ResidentError::Tree(BTreeError::EntryTooLarge))
     ));
     assert_eq!(db.core.preparing.load(Ordering::Acquire), 1);
@@ -411,7 +420,10 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
             &self.wal
         }
         fn reserve(&self, append: u64) -> io::Result<()> {
-            assert_eq!(append, redo::growth(MAX_INSTALLS - 1, FRAMES - 1));
+            assert_eq!(
+                append,
+                Layout::Standard.growth(MAX_INSTALLS - 1, FRAMES - 1)
+            );
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err(io::ErrorKind::StorageFull.into());
             }
@@ -431,8 +443,8 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     drop(db);
     let store = reacquire(dir.path());
-    let (wal, undo) = open_epoch(&store).unwrap();
-    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let device = Arc::new(RefuseOnce {
         wal,
         calls: Default::default(),
@@ -522,7 +534,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     let path = dir.path();
     let mut db = ResidentDatabase::create(path).unwrap();
     let batch = |db: &ResidentDatabase, n: u8| {
-        let value = [n; 58];
+        let value = [n; MAX_VALUE];
         let writes: Vec<_> = (1..=MAX_WRITES as u64)
             .map(|id| put(StorageObjectId::new(id), b"k", &value))
             .collect();
@@ -540,8 +552,8 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     let history = || fs::metadata(undo_store::epoch_path(path, 1)).unwrap().len();
     let seed = wal();
     let header = history();
-    let pair = redo::install_bytes(MAX_WRITES) + redo::OUTCOME;
-    let frame = 28 + mvcc::RECORD_HEADER_SIZE as u64 + 58;
+    let pair = Layout::Standard.install_bytes(MAX_WRITES) + redo::OUTCOME;
+    let frame = 28 + mvcc::RECORD_HEADER_SIZE as u64 + MAX_VALUE as u64;
     for n in 1..=MAX_INSTALLS {
         if n == MAX_INSTALLS {
             db.checkpoint().unwrap();
@@ -557,7 +569,10 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
         batch(&db, n as u8);
         assert_eq!(wal(), seed + n * pair);
         assert_eq!(history(), header + n * MAX_WRITES as u64 * frame);
-        assert!(wal() + redo::growth(MAX_INSTALLS - n, FRAMES - OBJECTS) <= redo::WAL_BYTES);
+        assert!(
+            wal() + Layout::Standard.growth(MAX_INSTALLS - n, FRAMES - OBJECTS)
+                <= Layout::Standard.wal_bytes()
+        );
     }
     assert_eq!(
         db.core.undo.durable_version().unwrap().get(),
@@ -571,7 +586,7 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
             db.snapshot()
                 .lookup(StorageObjectId::new(id), b"k")
                 .unwrap(),
-            Some(vec![MAX_INSTALLS as u8; 58])
+            Some(vec![MAX_INSTALLS as u8; MAX_VALUE])
         );
     }
     db.rotate(u64::MAX).unwrap();
@@ -579,14 +594,14 @@ fn full_directories_and_all_effects_fit_the_remaining_epoch_grant() {
     drop(db);
     assert_eq!(
         reopen(path).unwrap().snapshot().lookup(ROWS, b"k").unwrap(),
-        Some(vec![9; 58])
+        Some(vec![9; MAX_VALUE])
     );
 }
 
 #[test]
 fn split_pressure_refuses_a_batch_but_admits_a_smaller_write() {
     let dir = tempfile::tempdir().unwrap();
-    let db = ResidentDatabase::create(dir.path()).unwrap();
+    let db = tiny(dir.path()).unwrap();
     let mut inserted = 0u32;
     loop {
         let keys: Vec<_> = (inserted..inserted + MAX_WRITES as u32)
@@ -627,8 +642,11 @@ fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
     assert!(
-        db.commit(&[put(ROWS, b"r", b"ok"), put(INDEX, b"k", &[0; 128])])
-            .is_err()
+        db.commit(&[
+            put(ROWS, b"r", b"ok"),
+            put(INDEX, b"k", &[0; MAX_VALUE + 1])
+        ])
+        .is_err()
     );
     assert_eq!(db.snapshot().created_at(ROWS).unwrap(), None);
     assert_eq!(db.snapshot().cut().get(), 0);
@@ -667,9 +685,9 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let wal = Arc::new(SegmentedFileLogDevice::open(&store, CONFIG).unwrap());
-    let undo = UndoStore::open(&store, CONFIG.sync_class).unwrap();
-    let replay = redo::Replay::read(&wal, &undo).unwrap();
+    let (layout, wal, undo) = open_epoch(&store).unwrap();
+    let wal = Arc::new(wal);
+    let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let device = CancelAfterInstall {
         wal,
@@ -680,7 +698,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     drop(store);
     let old = db.snapshot();
     let keys: Vec<_> = (0..24u8).map(|key| [key]).collect();
-    let mut writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 48])).collect();
+    let mut writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 900])).collect();
     writes.push(put(INDEX, b"loser", b"hidden"));
     assert!(matches!(
         db.commit_cancellable(&writes, &cancel),
@@ -785,7 +803,7 @@ impl LogDevice for CrashWal {
                 self.inner.append(bytes)?;
                 exit(42);
             }
-            "partial-outcome"
+            "partial-outcome" | "wide-loser"
                 if matches!(
                     parse_log_prefix(bytes).0.as_slice(),
                     [LogRecord::ResidentOutcome { .. }]
@@ -873,9 +891,9 @@ fn crash_child() {
         db
     } else {
         let store = reacquire(path);
-        let (wal, undo) = open_epoch(&store).unwrap();
+        let (layout, wal, undo) = open_epoch(&store).unwrap();
         let wal = Arc::new(wal);
-        let replay = redo::Replay::read(&wal, &undo).unwrap();
+        let replay = redo::Replay::read(layout, &wal, &undo).unwrap();
         if point == "replay" {
             exit(42);
         }
@@ -889,6 +907,10 @@ fn crash_child() {
         assert_ne!(point, "seal", "expected an abort seal during recovery");
         db
     };
+    if point == "wide-loser" {
+        db.commit(&[put(ROWS, b"r", b"x")]).unwrap();
+        panic!("expected process loss during outcome");
+    }
     if db.snapshot().cut().get() == 0 {
         seed(&db);
     } else {
@@ -1244,8 +1266,11 @@ fn recovery_does_not_trim_more_than_one_installers_history() {
 #[test]
 fn oversized_recovery_inputs_are_rejected_before_tail_repair() {
     for (file, limit) in [
-        ("wal/wal-00000000.seg", redo::WAL_BYTES),
-        (crate::vnext::store::UNDO_FILE_NAME, UNDO.bytes()),
+        ("wal/wal-00000000.seg", Layout::Standard.wal_bytes()),
+        (
+            crate::vnext::store::UNDO_FILE_NAME,
+            Layout::Standard.undo().bytes(),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         drop(ResidentDatabase::create(dir.path()).unwrap());

@@ -24,11 +24,13 @@ written pages. These are [qualification](qualification.md) requirements,
 not a claim of serving readiness.
 
 `vnext::ResidentDatabase` exercises process-loss recovery from a physical
-checkpoint. The experimental RDB8 format logs installed page images and object
+checkpoint. The experimental RDB9 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
 stay invisible. A complete final installation without an outcome is sealed
 as aborted on reopen, after validating the tree graph and required undo.
+The selected format fixes the page size. Open and offline recycling check
+the manifest and arena header before allowing WAL or undo tail repair.
 Earlier resident formats are rejected, not upgraded.
 
 `checkpoint()` captures a complete WAL frame boundary without draining the
@@ -199,8 +201,14 @@ changes across eviction. A spill is never a recovery input or a checkpoint
 image. Trimming is explicit; it does not reclaim logical page grants or
 impose an automatic cache target.
 
-RDB8 allows 128 installations per epoch including aborts, 32 objects, 32 inline
-writes per batch and 512 logical 512-byte pages. Admission reserves new
+RDB9 allows 128 installations per epoch including aborts, 32 objects, 32 inline
+writes per batch and 512 logical 4 KiB pages. The key and value together
+may occupy at most 955 bytes: a quarter of the 4,032 usable bytes, less
+the 12-byte slot, one-byte tag and 40-byte version header. This leaves
+room for a full high fence after splitting. Larger entries are refused
+before shared installation; there is no resident overflow path.
+
+Admission reserves new
 object roots plus one sibling per level (at most ten) and a new root per
 distinct effect. A smaller batch may fit after a refusal.
 
