@@ -168,7 +168,59 @@ fn interrupted_reserve_transfer_never_selects_scratch_or_loses_the_suffix() {
 }
 
 #[test]
-fn shared_handoff_excludes_dispatch_without_stopping_existing_readers() {
+fn shared_checkpoint_admits_readers_even_during_manifest_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = ResidentLimits {
+        pinned_wal_bytes: Layout::Standard.install_bytes(2 * FRAMES.ilog2() as usize + 3)
+            + redo::OUTCOME,
+        ..ResidentLimits::default()
+    };
+    let db = ResidentDatabase::create_with_limits(dir.path(), limits)
+        .unwrap()
+        .into_shared();
+    db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let view = std::thread::scope(|scope| {
+        let handle = &db;
+        let writer = scope.spawn(move || {
+            PAUSE.set(Some(Pause {
+                at: "renamed",
+                notify,
+                resume: paused,
+            }));
+            handle.commit_with_maintenance(&[put(ROWS, b"r", b"new")], u64::MAX)
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let view = db.snapshot().unwrap();
+        assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+        assert!(matches!(db.current(), Err(ResidentError::Busy)));
+        resume.send(()).unwrap();
+        let position = writer.join().unwrap().unwrap();
+        assert_eq!((position.csn.get(), position.lsn.segment()), (2, 0));
+        view
+    });
+    assert_eq!(view.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(
+        db.reader().unwrap().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
+    );
+    assert!(matches!(
+        view.commit(&[put(ROWS, b"r", b"stale")]),
+        Err(ResidentError::SerializationFailure)
+    ));
+    drop(db);
+    assert_eq!(reopen(dir.path()).unwrap().snapshot().cut().get(), 2);
+}
+
+#[test]
+fn shared_handoff_admits_readers_during_staging_but_not_selection() {
+    for point in ["segment", "synced", "renamed", "retired"] {
+        shared_handoff_at(point);
+    }
+}
+
+fn shared_handoff_at(point: &'static str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let db = ResidentDatabase::create(path).unwrap().into_shared();
@@ -183,7 +235,7 @@ fn shared_handoff_excludes_dispatch_without_stopping_existing_readers() {
         let handle = &db;
         let writer = scope.spawn(move || {
             PAUSE.set(Some(Pause {
-                at: "segment",
+                at: point,
                 notify,
                 resume: paused,
             }));
@@ -195,10 +247,44 @@ fn shared_handoff_excludes_dispatch_without_stopping_existing_readers() {
             db.commit_with_maintenance(&writes, u64::MAX),
             Err(ResidentError::Busy)
         ));
-        assert!(matches!(db.snapshot(), Err(ResidentError::Busy)));
+        let staged = if matches!(point, "segment" | "synced") {
+            let reader = db.reader().unwrap();
+            let snapshot = db.snapshot().unwrap();
+            assert_eq!(snapshot.cut(), old.cut());
+            assert_eq!(reader.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+            assert_eq!(snapshot.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+            assert!(matches!(
+                db.snapshot().unwrap().commit(&writes),
+                Err(ResidentError::Busy)
+            ));
+            Some((reader, snapshot))
+        } else {
+            assert!(matches!(db.reader(), Err(ResidentError::Busy)));
+            assert!(matches!(db.snapshot(), Err(ResidentError::Busy)));
+            None
+        };
         assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         resume.send(()).unwrap();
         assert_eq!(writer.join().unwrap().unwrap().csn.get(), MAX_INSTALLS + 1);
+        if let Some((reader, snapshot)) = staged {
+            assert_eq!(reader.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+            assert_eq!(snapshot.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+            assert_eq!(
+                db.current()
+                    .unwrap()
+                    .pressure()
+                    .retired
+                    .unwrap()
+                    .readers
+                    .unwrap()
+                    .handles,
+                3
+            );
+            assert!(matches!(
+                snapshot.commit(&writes),
+                Err(ResidentError::SerializationFailure)
+            ));
+        }
     });
     assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
     assert!(matches!(
@@ -219,6 +305,57 @@ fn shared_handoff_excludes_dispatch_without_stopping_existing_readers() {
         db.snapshot().lookup(ROWS, b"r").unwrap(),
         Some(b"new".to_vec())
     );
+}
+
+#[test]
+fn staging_reader_remains_current_when_successor_creation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap().into_shared();
+    let value = vec![5; overflow::MAX_VALUE];
+    let writes = [put(ROWS, b"r", &value)];
+    for _ in 0..29 {
+        db.commit(&writes).unwrap();
+    }
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let view = std::thread::scope(|scope| {
+        let handle = &db;
+        let batch = &writes;
+        let writer = scope.spawn(move || {
+            PAUSE.set(Some(Pause {
+                at: "created",
+                notify,
+                resume: paused,
+            }));
+            handle.commit_with_maintenance(batch, u64::MAX)
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let view = db.snapshot().unwrap();
+        assert_eq!(view.lookup(ROWS, b"r").unwrap().as_ref(), Some(&value));
+        let obstacle = undo_store::epoch_path(path, 1);
+        fs::create_dir(&obstacle).unwrap();
+        resume.send(()).unwrap();
+        assert!(writer.join().unwrap().is_err());
+        fs::remove_dir(obstacle).unwrap();
+        view
+    });
+    // The original epoch is still authoritative. A small conditional
+    // update fits without rotating and must certify against the same core.
+    assert_eq!(
+        view.commit(&[put(ROWS, b"r", b"small")]).unwrap().csn.get(),
+        30
+    );
+    assert_eq!(
+        db.commit_with_maintenance(&writes, u64::MAX)
+            .unwrap()
+            .lsn
+            .segment(),
+        1
+    );
+    assert!(db.current().unwrap().pressure().retired.is_none());
+    drop(db);
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 31);
 }
 
 #[test]
@@ -244,6 +381,8 @@ fn shared_gate_fences_unwinding_maintenance_before_and_after_selection() {
             }))
             .is_err()
         );
+        assert!(matches!(db.reader(), Err(ResidentError::Fenced)));
+        assert!(matches!(db.snapshot(), Err(ResidentError::Fenced)));
         assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
         assert!(matches!(
             db.commit_with_maintenance(&writes, u64::MAX),

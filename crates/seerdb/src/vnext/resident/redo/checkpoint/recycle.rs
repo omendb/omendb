@@ -47,13 +47,14 @@ impl ResidentDatabase {
     /// At most one retired epoch may be pinned. A publication failure fences
     /// the writer; drop all views and reopen to discover the selected map.
     pub fn rotate(&mut self, budget: u64) -> Result<CommitSeq, ResidentError> {
-        self.rotate_for(budget, None)
+        self.rotate_for(budget, None, None)
     }
 
     pub(in crate::vnext::resident) fn rotate_for(
         &mut self,
         budget: u64,
         demand: Option<PageDemand>,
+        staging: Option<&shared::StagingReaders>,
     ) -> Result<CommitSeq, ResidentError> {
         let core = &self.core;
         core.admission
@@ -72,6 +73,9 @@ impl ResidentDatabase {
         if self.retired.upgrade().is_some() {
             return Err(ResidentError::EpochPressure);
         }
+        // The worker is idle and dispatch excluded. New readers may still
+        // pin this stable cut while recovery and packing perform I/O.
+        let readers = staging.map(|route| route.open(core));
         let Recovered { state, arena, .. } = recover(core.layout, wal, |n, visit| {
             core.undo.visit_prefix(n, visit)?;
             Ok(&core.undo)
@@ -95,6 +99,9 @@ impl ResidentDatabase {
         // preparation credit belongs to the handle, not the retired epoch.
         successor.preparing = self.preparing.clone();
         successor.retired = Arc::downgrade(core);
+        // Close admission before the first ambiguous publication step.
+        // Earlier refusals and unwinds also close the route by scope exit.
+        drop(readers);
         let mut fence = Handoff(Some(&core.admission));
         select(wal)?;
         // The arena and spare manifest belong to the store, not the

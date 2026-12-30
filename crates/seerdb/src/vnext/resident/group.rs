@@ -283,13 +283,14 @@ impl ResidentDatabase {
         writes: &[ResidentWrite<'_>],
         budget: u64,
     ) -> Result<CommitPosition, ResidentError> {
-        complete(self.dispatch_with_maintenance(writes, budget)?)
+        complete(self.dispatch_with_maintenance(writes, budget, None)?)
     }
 
     pub(super) fn dispatch_with_maintenance(
         &mut self,
         writes: &[ResidentWrite<'_>],
         budget: u64,
+        staging: Option<&shared::StagingReaders>,
     ) -> Result<Receiver<Reply>, ResidentError> {
         let prepared = self.prepare(writes, &AtomicBool::new(false))?;
         self.require_idle()?;
@@ -300,10 +301,13 @@ impl ResidentDatabase {
         match plan {
             Plan::Ready => {}
             Plan::Checkpoint => {
+                // A checkpoint never replaces the live epoch, even while
+                // the manifest rename is awaiting directory sync.
+                let _readers = staging.map(|route| route.open(&self.core));
                 self.checkpoint_with_budget(budget)?;
             }
             Plan::Rotate(demand) => {
-                self.rotate_for(budget, Some(demand))?;
+                self.rotate_for(budget, Some(demand), staging)?;
             }
         }
         self.dispatch(prepared, None)

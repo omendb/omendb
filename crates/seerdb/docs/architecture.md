@@ -150,14 +150,18 @@ copy budget does not cover the write's own reservations.
 On a direct handle this requires mutable access. `into_shared()` transfers
 the same database and worker to a `SharedResidentDatabase`. Shared callers
 can request maintenance through `&self`. A nonblocking gate excludes new
-requests through dispatch, not through the WAL sync or reply. Contention
+write requests through dispatch, not through the WAL sync or reply. Contention
 returns `Busy`. An ordinary commit can join an accepted leader. A shared
 `current()` guard permits epoch-local operations such as rechecks and
 checkpoints; release it before requesting maintenance. An unwind with the
 exclusive gate held fences the shared handle until reopen.
 
 Shared `reader()` and `snapshot()` views pin their original epoch without
-holding the gate. After rotation the view stays readable, but a conditional
+holding the gate. New views can pin the idle epoch throughout a WAL-only
+checkpoint and while rotation validates and stages a successor. Rotation
+closes this read path before selector publication, or on staging failure
+or unwind. New views return `Busy` during the switch. After rotation the
+view stays readable, but a conditional
 commit returns `SerializationFailure` before preparation, even when the
 visible cut did not change. The successor has its own certification history.
 
