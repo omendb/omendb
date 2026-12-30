@@ -6,7 +6,7 @@ mod checkpoint;
 use super::*;
 use crate::vnext::segment_log::SegmentReader;
 use ResidentError::Invalid;
-pub(super) use checkpoint::{checkpoint, initialize, open_epoch, recycle};
+pub(super) use checkpoint::{checkpoint, initialize, open_epoch, reclaim, recycle};
 use std::collections::BTreeMap;
 use undo_store::UndoDigest;
 

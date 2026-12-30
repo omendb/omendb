@@ -18,6 +18,7 @@ pub(in crate::vnext::resident) fn recycle(
         },
     ) = open_selected(store)?;
     validate_map(&state)?;
+    reclaim(&wal)?;
     if let Some(abort) = state.seal.take() {
         wal.reserve(OUTCOME)?;
         wal.sync_through(wal.append(&abort.to_bytes()?)?)?;
@@ -92,7 +93,7 @@ impl ResidentDatabase {
         let mut successor = Self::assemble(
             next.undo,
             Arc::new(next.wal),
-            (next.state, next.floor),
+            EpochStart::Fresh(next.state, next.floor),
             core.limits,
         )?;
         // A privately prepared blind write can cross the handoff. Its
@@ -144,13 +145,12 @@ fn build(
     // A previous rename may have been interrupted before directory sync.
     // Stabilize the selection before touching any unselected slot or file.
     durable_fs::fsync_dir(dir)?;
-    if let Some(previous) = current.checked_sub(1) {
-        discard(dir, previous)?;
-    }
     if state.last_owner == state.start_owner {
         return Ok(None);
     }
     let next = current.checked_add(1).ok_or(ResidentError::Limit)?;
+    // Recovery or the last completed switch already retired the previous
+    // pair. Only a failed build in this open can have left a candidate.
     discard(dir, next)?;
     let retained = state.detach_history(undo)?;
     state.pack()?;
@@ -224,17 +224,54 @@ fn select(old: &SegmentedFileLogDevice) -> Result<(), ResidentError> {
     Ok(())
 }
 
+fn unlink(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// Called only after the selected history and complete page graph validate.
+// A crash may have left either neighbour, or just one member of its pair.
+// Stabilize the selector before removing anything a prior map could need.
+pub(in crate::vnext::resident) fn reclaim(
+    wal: &SegmentedFileLogDevice,
+) -> Result<(), ResidentError> {
+    let dir = wal.resident_directory();
+    let wal_dir = dir.join(WAL_DIRECTORY_NAME);
+    let current = wal.resident_epoch() as u32;
+    durable_fs::fsync_dir(dir)?;
+    let mut wal_changed = false;
+    let mut root_changed = false;
+    for epoch in [current.checked_sub(1), current.checked_add(1)]
+        .into_iter()
+        .flatten()
+    {
+        if unlink(&segment_path(&wal_dir, u64::from(epoch)))? {
+            wal_changed = true;
+            #[cfg(test)]
+            tests::checkpoint::stage("reclaim-wal");
+        }
+        root_changed |= unlink(&undo_store::epoch_path(dir, epoch))?;
+    }
+    // Neither temporary manifest carries a grant across a process restart.
+    for name in [BUILD, RESERVE] {
+        root_changed |= unlink(&dir.join(name))?;
+    }
+    if wal_changed {
+        durable_fs::fsync_dir(&wal_dir)?;
+    }
+    if root_changed {
+        durable_fs::fsync_dir(dir)?;
+    }
+    Ok(())
+}
+
 fn discard(dir: &Path, epoch: u32) -> Result<(), ResidentError> {
     let wal_dir = dir.join(WAL_DIRECTORY_NAME);
-    for path in [
-        segment_path(&wal_dir, u64::from(epoch)),
-        undo_store::epoch_path(dir, epoch),
-    ] {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
+    unlink(&segment_path(&wal_dir, u64::from(epoch)))?;
+    unlink(&undo_store::epoch_path(dir, epoch))?;
     durable_fs::fsync_dir(&wal_dir)?;
     durable_fs::fsync_dir(dir)?;
     Ok(())

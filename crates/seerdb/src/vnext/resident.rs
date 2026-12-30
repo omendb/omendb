@@ -304,6 +304,13 @@ pub struct ResidentDatabase {
     core: Arc<Core>,
 }
 
+// Only exclusive recovery may reap neighbouring epochs. In particular a
+// freshly assembled rotation candidate still has a live predecessor.
+enum EpochStart {
+    Reopen(redo::Replay, usize),
+    Fresh(redo::Replay, usize),
+}
+
 struct Core {
     layout: Layout,
     limits: ResidentLimits,
@@ -349,8 +356,8 @@ impl ResidentDatabase {
         let wal = Arc::new(SegmentedFileLogDevice::create(&store, config)?);
         let base = redo::seed_record(layout, undo.store(), 0, 0, Default::default()).to_bytes()?;
         wal.sync_through(wal.append(&base)?)?;
-        let initial = redo::initialize(layout, &wal)?;
-        Self::assemble(undo, wal, initial, limits)
+        let (state, floor) = redo::initialize(layout, &wal)?;
+        Self::assemble(undo, wal, EpochStart::Fresh(state, floor), limits)
     }
 
     /// Spill unpinned pages to disposable storage and release their memory.
@@ -418,9 +425,13 @@ impl ResidentDatabase {
     fn assemble(
         mut undo: UndoStore,
         wal: Arc<dyn ResidentLog>,
-        (mut replay, floor): (redo::Replay, usize),
+        start: EpochStart,
         limits: ResidentLimits,
     ) -> Result<Self, ResidentError> {
+        let (mut replay, floor, reopening) = match start {
+            EpochStart::Reopen(state, floor) => (state, floor, true),
+            EpochStart::Fresh(state, floor) => (state, floor, false),
+        };
         let layout = replay.layout;
         let spill = Arc::new(spill::Scratch::new(wal.segment(), layout));
         let buffer = BufferPool::spillable(FRAMES, layout.page_bytes(), spill)?;
@@ -430,6 +441,9 @@ impl ResidentDatabase {
         let last_owner = replay.last_owner;
         let seal = replay.seal.take();
         let retained = replay.install(&buffer, &objects)?;
+        if reopening {
+            redo::reclaim(wal.segment())?;
+        }
         if let Some(outcome) = seal {
             wal.reserve(redo::OUTCOME)?;
             wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;

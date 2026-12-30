@@ -86,6 +86,13 @@ for the durable anchors.
 The compact map is rewritten in full. An ordinary checkpoint retains
 the epoch's WAL and undo and does not extend the installation budget.
 
+On exclusive reopen or offline recycling, recovery verifies the selected
+history and page graph and syncs the selector directory before reclaiming
+either adjacent epoch's WAL and undo files. It also removes stale
+`resident.build` and `resident.reserve` files. Cleanup precedes loser-seal
+reservation. An error stops recovery; a retry can finish a partially removed
+pair without another rotation. A staged successor cannot perform this cleanup.
+
 `ResidentDatabase::recycle(path)` requires a closed store. Under the same
 exclusive directory lock it validates the selected state, seals a terminal
 loser if needed, and builds a new epoch. No snapshots survive the handoff.

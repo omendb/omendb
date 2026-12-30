@@ -578,6 +578,9 @@ fn interrupted_recycling_selects_only_the_published_epoch() {
             crash(path, "replay");
             let db = reopen(path).unwrap();
             assert_eq!(db.core.wal.segment().resident_epoch(), u64::from(published));
+            assert_files(path, u32::from(published));
+            assert!(!path.join("resident.build").exists());
+            assert!(!path.join("resident.reserve").exists());
             check_recovered_pair(&db, 2, false, false);
         }
         assert_eq!(recycle(path).get(), 2);
@@ -585,6 +588,70 @@ fn interrupted_recycling_selects_only_the_published_epoch() {
         crash(path, "follow-up");
         check_recovered_pair(&reopen(path).unwrap(), 2, false, true);
     }
+}
+
+#[test]
+fn interrupted_reclamation_resumes_on_either_side_of_selection() {
+    for (point, selected) in [("recycle-synced", 0u32), ("recycle-renamed", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        seed(&db);
+        update(&db);
+        drop(db);
+        crash(path, point);
+        let base = fs::read(path.join("resident.base")).unwrap();
+        let abandoned = 1 - selected;
+        let wal = segment_path(&path.join("wal"), u64::from(abandoned));
+        let undo = undo_store::epoch_path(path, abandoned);
+        assert!(wal.is_file() && undo.is_file());
+
+        // Offline recovery loses the process between unlinking the two
+        // components. Ordinary open must finish without another handoff.
+        crash(path, "recycle-reclaim-wal");
+        assert!(!wal.exists() && undo.is_file());
+        crash(path, "replay");
+        let db = reopen(path).unwrap();
+        assert_files(path, selected);
+        assert_eq!(fs::read(path.join("resident.base")).unwrap(), base);
+        check_recovered_pair(&db, 2, false, false);
+        db.commit(&[put(ROWS, b"after", b"ok"), put(INDEX, b"ok", b"after")])
+            .unwrap();
+        drop(db);
+        check_recovered_pair(&reopen(path).unwrap(), 2, false, true);
+        assert_files(path, selected);
+    }
+}
+
+#[test]
+fn cleanup_failure_precedes_loser_sealing_and_preserves_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    drop(db);
+    crash(path, "installed");
+    let wal = segment_path(&path.join("wal"), 0);
+    let installation = fs::read(&wal).unwrap();
+    let obstacle = path.join("resident.build");
+    fs::create_dir(&obstacle).unwrap();
+    assert!(matches!(reopen(path), Err(ResidentError::Io(_))));
+    assert!(matches!(
+        after_release(|| ResidentDatabase::recycle(path)),
+        Err(ResidentError::Io(_))
+    ));
+    assert_eq!(fs::read(&wal).unwrap(), installation);
+    fs::remove_dir(obstacle).unwrap();
+    crash(path, "seal");
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        fs::metadata(&wal).unwrap().len(),
+        installation.len() as u64 + redo::OUTCOME
+    );
+    check_recovered_pair(&db, 1, true, false);
+    drop(db);
+    crash(path, "follow-up");
+    check_recovered_pair(&reopen(path).unwrap(), 1, true, true);
 }
 
 #[test]
@@ -641,6 +708,7 @@ fn selected_epoch_damage_never_falls_back_to_the_retired_files() {
         assert!(file(0).is_file());
         fs::remove_file(file(1)).unwrap();
         assert!(reopen(path).is_err());
+        assert!(file(0).is_file());
         fs::copy(file(0), file(1)).unwrap();
         assert!(reopen(path).is_err());
     }

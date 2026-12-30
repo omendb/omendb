@@ -7,7 +7,7 @@ mod recycle;
 use super::*;
 use crate::vnext::segment_log::WAL_HEADER_BYTES;
 use images::Arena;
-pub(in crate::vnext::resident) use recycle::recycle;
+pub(in crate::vnext::resident) use recycle::{reclaim, recycle};
 use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -374,14 +374,14 @@ fn open_selected(
 
 pub(in crate::vnext::resident) fn open_epoch(
     store: &StoreDirectory,
-) -> Result<(SegmentedFileLogDevice, UndoStore, (Replay, usize)), ResidentError> {
+) -> Result<(SegmentedFileLogDevice, UndoStore, EpochStart), ResidentError> {
     let (
         wal,
         Recovered {
             state, floor, undo, ..
         },
     ) = open_selected(store)?;
-    Ok((wal, undo, (state, floor)))
+    Ok((wal, undo, EpochStart::Reopen(state, floor)))
 }
 
 struct Selected {
