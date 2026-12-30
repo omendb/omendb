@@ -17,6 +17,8 @@ use super::{
     LogDevice, LogRecord, Lsn, StoreComponent, StoreDirectory, StoreError, StoreIncarnation,
 };
 use durable_fs::{SyncClass, fsync_dir, fsync_dir_chain, sync_file_all, sync_file_data};
+#[cfg(test)]
+pub(super) use reader::FRAME_CHECKS;
 pub(super) use reader::SegmentReader;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -138,23 +140,58 @@ impl SegmentedFileLogDevice {
     /// foreign incarnations fail closed, and a successful open does not report a
     /// durable frontier.
     pub fn open(store: &StoreDirectory, config: SegmentedLogConfig) -> io::Result<Self> {
-        Self::open_segments(store, config, None, config.segment_bytes)
+        Self::open_segments(store, config, None)
     }
 
-    pub(super) fn open_resident(
+    // Keep the unverified append offset private until the selected map,
+    // frame stream and undo dependencies have all passed recovery.
+    pub(super) fn open_resident<T, E: From<io::Error>>(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
         epoch: u32,
         max_frame: u64,
-    ) -> io::Result<Self> {
-        Self::open_segments(store, config, Some(epoch), max_frame)
+        recover: impl FnOnce(&Self, &mut SegmentReader) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        let mut wal = Self::open_segments(store, config, Some(epoch))?;
+        // Validate the same file we may truncate. The cloned descriptor
+        // shares its cursor; restore the verified append position below.
+        let path = segment_path(&wal._lease.wal_directory(), wal.first_segment);
+        let state = wal
+            .state
+            .get_mut()
+            .map_err(|_| io::Error::other("WAL state poisoned"))?;
+        let mut prefix = SegmentReader::open(
+            state.file.try_clone()?,
+            &path,
+            wal.store,
+            state.segment,
+            config.segment_bytes,
+            max_frame,
+            Some(state.offset),
+        )?;
+        prefix.begin_recovery();
+        let recovered = recover(&wal, &mut prefix)?;
+        let end = prefix.verified_end()?;
+        let state = wal
+            .state
+            .get_mut()
+            .map_err(|_| io::Error::other("WAL state poisoned"))?;
+        if end < state.offset {
+            state.file.set_len(end)?;
+            sync_file_all(&state.file, config.sync_class)?;
+        }
+        state.file.seek(SeekFrom::Start(end))?;
+        state.offset = end;
+        let lsn = Lsn::from_wal_position(u64::from(epoch), end)
+            .ok_or_else(|| corrupt("invalid recovered WAL position"))?;
+        wal.sync_through(lsn)?;
+        Ok((wal, recovered))
     }
 
     fn open_segments(
         store: &StoreDirectory,
         config: SegmentedLogConfig,
         resident: Option<u32>,
-        max_frame: u64,
     ) -> io::Result<Self> {
         validate_config(config)?;
         let lease = Arc::new(store.claim(StoreComponent::Wal).map_err(store_io)?);
@@ -176,42 +213,50 @@ impl SegmentedFileLogDevice {
         validate_segment_sequence(&segments)?;
 
         let final_segment = *segments.last().expect("segment list is nonempty");
-        let mut final_valid_len = 0u64;
-        for &segment in &segments {
-            let path = segment_path(&directory, segment);
-            let mut reader = SegmentReader::open(
-                &path,
-                incarnation,
-                segment,
-                config.segment_bytes,
-                max_frame,
-                None,
-            )?;
-            while reader.position() < reader.end() {
-                if reader.scan()?.is_none() {
-                    if segment != final_segment {
-                        return Err(corrupt("incomplete nonfinal WAL segment"));
+        let mut final_valid_len = None;
+        // The single resident segment is checked by the recovery callback.
+        if resident.is_none() {
+            for &segment in &segments {
+                let path = segment_path(&directory, segment);
+                let mut reader = SegmentReader::open(
+                    File::open(&path)?,
+                    &path,
+                    incarnation,
+                    segment,
+                    config.segment_bytes,
+                    config.segment_bytes,
+                    None,
+                )?;
+                while reader.position() < reader.end() {
+                    if reader.scan()?.is_none() {
+                        if segment != final_segment {
+                            return Err(corrupt("incomplete nonfinal WAL segment"));
+                        }
+                        break;
                     }
-                    break;
                 }
+                reader.check_length()?;
+                final_valid_len = Some(reader.position() as u64);
             }
-            reader.check_length()?;
-            final_valid_len = reader.position() as u64;
         }
 
         let path = segment_path(&directory, final_segment);
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let metadata_len = file.metadata()?.len();
-        if final_valid_len > metadata_len {
-            return Err(corrupt(
-                "WAL repair length exceeds the final segment length",
-            ));
+        if let Some(end) = final_valid_len {
+            if end > metadata_len {
+                return Err(corrupt(
+                    "WAL repair length exceeds the final segment length",
+                ));
+            }
+            if end < metadata_len {
+                file.set_len(end)?;
+                sync_file_all(&file, config.sync_class)?;
+            }
+            file.seek(SeekFrom::Start(end))?;
         }
-        if final_valid_len < metadata_len {
-            file.set_len(final_valid_len)?;
-            sync_file_all(&file, config.sync_class)?;
-        }
-        file.seek(SeekFrom::Start(final_valid_len))?;
+        // Resident recovery starts at byte zero with a captured extent.
+        let offset = final_valid_len.unwrap_or(metadata_len);
 
         Ok(Self {
             store: incarnation,
@@ -219,7 +264,7 @@ impl SegmentedFileLogDevice {
             first_segment: segments[0],
             state: Mutex::new(SegmentState {
                 segment: final_segment,
-                offset: final_valid_len,
+                offset,
                 file,
                 dirty_segments: segments.into_iter().collect(),
                 directory_dirty: true,
@@ -243,6 +288,7 @@ impl SegmentedFileLogDevice {
         for segment in segments {
             let path = segment_path(&directory, segment);
             let mut reader = SegmentReader::open(
+                File::open(&path)?,
                 &path,
                 self.store,
                 segment,
@@ -314,6 +360,7 @@ impl SegmentedFileLogDevice {
         let end = self.resident_end()?;
         let path = segment_path(&self._lease.wal_directory(), self.first_segment);
         SegmentReader::open(
+            File::open(&path)?,
             &path,
             self.store,
             self.first_segment,

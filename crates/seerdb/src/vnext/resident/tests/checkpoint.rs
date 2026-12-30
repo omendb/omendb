@@ -773,17 +773,8 @@ fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
         }
         rejected(reopen(path).err().unwrap());
         rejected(after_release(|| ResidentDatabase::recycle(path)).unwrap_err());
-        // A torn outcome may be removed but must not be replaced by a seal.
-        let after = fs::read(&wal).unwrap();
-        assert!(before.starts_with(&after));
-        assert_eq!(
-            before.len() - after.len(),
-            if sealed {
-                0
-            } else {
-                redo::OUTCOME as usize / 2
-            }
-        );
+        // A failed history check cannot authorize even torn-tail repair.
+        assert_eq!(fs::read(&wal).unwrap(), before);
         assert_eq!(fs::read(path.join("resident.base")).unwrap(), selected);
         assert_eq!(fs::read(&undo).unwrap(), stale);
         fs::write(&undo, original).unwrap();
@@ -982,6 +973,60 @@ fn unselected_torn_image_is_reusable_but_a_selected_image_is_mandatory() {
 }
 
 #[test]
+fn startup_repairs_only_a_torn_uncovered_suffix_after_frame_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let wal = path.join("wal/wal-00000000.seg");
+    seed(&db);
+    let first_end = fs::metadata(&wal).unwrap().len() as usize;
+    update(&db);
+    db.checkpoint().unwrap();
+    let covered = fs::metadata(&wal).unwrap().len() as usize;
+    db.commit(&[put(ROWS, b"later", b"ok")]).unwrap();
+    drop(db);
+    let valid = fs::read(&wal).unwrap();
+
+    // Damage an interior covered checksum or the complete final outcome.
+    // Neither is repairable, even with an incomplete header after it.
+    for end in [first_end, valid.len()] {
+        let mut damaged = valid.clone();
+        damaged[end - 1] ^= 1;
+        damaged.extend_from_slice(&[1, 2, 3]);
+        fs::write(&wal, &damaged).unwrap();
+        assert!(
+            matches!(reopen(path), Err(ResidentError::Io(e)) if e.kind()==io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&wal).unwrap(), damaged);
+    }
+    // An incomplete covered outcome is loss of a required dependency,
+    // not an unconfirmed installation to abort.
+    fs::write(&wal, &valid[..covered - 1]).unwrap();
+    assert!(matches!(
+        reopen(path),
+        Err(ResidentError::Invalid("missing checkpoint WAL prefix"))
+    ));
+    assert_eq!(fs::read(&wal).unwrap(), &valid[..covered - 1]);
+
+    let mut torn = valid.clone();
+    torn.extend_from_slice(&[1, 2, 3]);
+    fs::write(&wal, torn).unwrap();
+    crash(path, "replay");
+    assert_eq!(fs::read(&wal).unwrap(), valid);
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"later").unwrap(),
+        Some(b"ok".to_vec())
+    );
+    assert_eq!(
+        db.commit(&[put(ROWS, b"next", b"ok")]).unwrap().csn.get(),
+        4
+    );
+    drop(db);
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 4);
+}
+
+#[test]
 fn impossible_frame_size_is_not_a_repairable_torn_tail() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
@@ -1041,6 +1086,12 @@ fn checkpoint_binds_covered_wal_content_not_just_valid_frame_lengths() {
     let (header, body) = valid.split_at(crate::vnext::segment_log::WAL_HEADER_BYTES);
     let (mut records, status) = parse_log_prefix(body);
     assert_eq!(status, LogParseStatus::Complete);
+    let checks = &crate::vnext::segment_log::FRAME_CHECKS;
+    checks.set(0);
+    let db = reopen(path).unwrap();
+    assert_eq!(checks.get(), records.len());
+    assert_eq!(db.snapshot().cut().get(), 103);
+    drop(db);
     let [
         _,
         LogRecord::ResidentInstall { images, .. },

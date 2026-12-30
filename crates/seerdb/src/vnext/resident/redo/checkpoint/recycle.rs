@@ -77,10 +77,13 @@ impl ResidentDatabase {
         // The worker is idle and dispatch excluded. New readers may still
         // pin this stable cut while recovery and packing perform I/O.
         let readers = staging.map(|route| route.open(core));
-        let Recovered { state, arena, .. } = recover(core.layout, wal, |n, visit| {
+        let mut prefix = wal.resident_prefix(core.layout.max_frame())?;
+        let Recovered { state, arena, .. } = recover(core.layout, wal, &mut prefix, |n, visit| {
             core.undo.visit_prefix(n, visit)?;
             Ok(&core.undo)
         })?;
+        wal.sync_through(lsn(wal, &prefix)?)?;
+        drop(prefix);
         if state.seal.is_some() || state.cut != cut || state.last_owner != last_owner {
             return Err(Invalid("live epoch disagrees with recovery"));
         }

@@ -41,9 +41,11 @@ and separate digests of the covered WAL and undo prefixes. If the cut ends
 inside a transaction, replay resumes at its installation. Only restart can seal a missing terminal outcome.
 The returned decision prefix can lead live visibility and is not an ACK.
 
-Checkpoint and restart stream the captured WAL prefix. They hash covered
-bytes in chunks and decode the replay suffix one frame at a time. A crossing
-installation is applied from the same bytes checked against the digest.
+Live checkpoints hash covered WAL bytes in chunks. Exclusive startup
+validates every covered frame as it hashes the same bytes, then decodes
+the replay suffix in the same pass. A crossing installation is applied
+from the bytes checked against the digest. Only startup may trim an
+incomplete uncovered frame, after replay and undo verification succeed.
 The digest is independent of the frame CRC32Cs: repeating that CRC over
 complete frames would not distinguish equal-length replacements. This
 checks consistency, not authenticity. Open rejects a frame larger than

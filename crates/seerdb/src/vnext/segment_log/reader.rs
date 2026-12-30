@@ -6,7 +6,20 @@ use crate::vnext::log::{RECORD_HEADER_SIZE, decode_complete_record, frame_size};
 use sha2::{Digest, Sha256};
 use std::io::{BufReader, Take};
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::vnext) static FRAME_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(PartialEq)]
+enum Tail {
+    Strict,
+    Recovering,
+    Torn,
+}
+
 pub(in crate::vnext) struct SegmentReader {
+    tail: Tail,
     input: BufReader<Take<File>>,
     end: usize,
     offset: usize,
@@ -17,6 +30,7 @@ pub(in crate::vnext) struct SegmentReader {
 
 impl SegmentReader {
     pub(super) fn open(
+        file: File,
         path: &Path,
         store: StoreIncarnation,
         segment: u64,
@@ -24,7 +38,6 @@ impl SegmentReader {
         max_frame: u64,
         cut: Option<u64>,
     ) -> io::Result<Self> {
-        let file = File::open(path)?;
         let end = match cut {
             Some(end) => end,
             None => file.metadata()?.len(),
@@ -38,6 +51,7 @@ impl SegmentReader {
         input.read_exact(&mut header)?;
         decode_wal_header(&header, store, segment, path)?;
         Ok(Self {
+            tail: Tail::Strict,
             input,
             end: usize::try_from(end).map_err(|_| corrupt("WAL segment too large"))?,
             offset: WAL_HEADER_BYTES,
@@ -48,6 +62,18 @@ impl SegmentReader {
             // distinguish different valid frames of the same length.
             anchor: cut.map(|_| Sha256::new_with_prefix(header)),
         })
+    }
+
+    pub(super) fn begin_recovery(&mut self) {
+        self.tail = Tail::Recovering;
+    }
+
+    pub(super) fn verified_end(self) -> io::Result<u64> {
+        self.check_length()?;
+        if self.offset != self.end && self.tail != Tail::Torn {
+            return Err(corrupt("incomplete WAL validation"));
+        }
+        Ok(self.offset as u64)
     }
 
     pub(super) fn check_length(&self) -> io::Result<()> {
@@ -73,10 +99,20 @@ impl SegmentReader {
         Ok(hash.clone().finalize().into())
     }
 
-    // Covered history needs only the checkpoint anchor, not decoded records.
+    // Live checkpoints need only the anchor. At startup this same pass
+    // replaces the container scan, so check every covered frame too.
     pub(in crate::vnext) fn hash_through(&mut self, end: usize) -> io::Result<()> {
         if !(self.offset..=self.end).contains(&end) {
             return Err(corrupt("invalid WAL checksum boundary"));
+        }
+        if self.tail == Tail::Recovering {
+            while self.offset < end {
+                self.record()?;
+            }
+            if self.offset != end {
+                return Err(corrupt("WAL anchor splits a frame"));
+            }
+            return Ok(());
         }
         while self.offset < end {
             let n = (end - self.offset).min(64 * 1024);
@@ -115,10 +151,25 @@ impl SegmentReader {
         self.scratch.resize(size, 0);
         self.input
             .read_exact(&mut self.scratch[RECORD_HEADER_SIZE..])?;
+        #[cfg(test)]
+        FRAME_CHECKS.set(FRAME_CHECKS.get() + 1);
         let record =
             decode_complete_record(&self.scratch).ok_or_else(|| corrupt("invalid WAL frame"))?;
         self.consume();
         Ok(Some(record))
+    }
+
+    // Only the uncovered suffix at exclusive startup may end in a torn
+    // frame. Keep the captured extent intact for the final length check.
+    pub(in crate::vnext) fn suffix_record(&mut self) -> io::Result<Option<LogRecord>> {
+        if self.tail != Tail::Recovering {
+            return self.record().map(Some);
+        }
+        let record = self.scan()?;
+        if record.is_none() {
+            self.tail = Tail::Torn;
+        }
+        Ok(record)
     }
 
     pub(in crate::vnext) fn record(&mut self) -> io::Result<LogRecord> {

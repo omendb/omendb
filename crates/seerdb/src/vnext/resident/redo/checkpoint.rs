@@ -299,11 +299,11 @@ struct Recovered<U> {
 fn recover<U: Borrow<UndoStore>>(
     layout: Layout,
     wal: &SegmentedFileLogDevice,
+    prefix: &mut SegmentReader,
     history: impl FnOnce(u64, &mut undo_store::Visitor<'_>) -> Result<U, UndoStoreError>,
 ) -> Result<Recovered<U>, ResidentError> {
-    let mut prefix = wal.resident_prefix(layout.max_frame())?;
     let mut arena = Arena::open(layout, wal)?;
-    let selected = load_map(wal, &mut prefix, &mut arena)?;
+    let selected = load_map(wal, prefix, &mut arena)?;
     let undo = selected.verify_history(history)?;
     let Selected {
         mut state,
@@ -312,9 +312,8 @@ fn recover<U: Borrow<UndoStore>>(
         ..
     } = selected;
     // Recovery does not publish a new checkpoint; retain the selected floor.
-    state.advance(&mut prefix, floor, crossing, undo.borrow(), true)?;
+    state.advance(prefix, floor, crossing, undo.borrow(), true)?;
     state.check_tail(undo.borrow())?;
-    wal.sync_through(lsn(wal, &prefix)?)?;
     Ok(Recovered {
         state,
         floor,
@@ -365,11 +364,17 @@ fn open_selected(
         u32::try_from(number(&mut input)?).map_err(|_| Invalid("invalid checkpoint epoch"))?;
     Arena::verify_layout(store, layout)?;
     let config = layout.config();
-    let wal = SegmentedFileLogDevice::open_resident(store, config, epoch, layout.max_frame())?;
-    let recovered = recover(layout, &wal, |_, visit| {
-        UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
-    })?;
-    Ok((wal, recovered))
+    SegmentedFileLogDevice::open_resident(
+        store,
+        config,
+        epoch,
+        layout.max_frame(),
+        |wal, prefix| {
+            recover(layout, wal, prefix, |_, visit| {
+                UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
+            })
+        },
+    )
 }
 
 pub(in crate::vnext::resident) fn open_epoch(

@@ -190,7 +190,12 @@ impl Replay {
             // Apply the exact crossing frame checked against the anchor.
             let install = match crossing.take() {
                 Some(record) => record,
-                None => wal.record()?,
+                None => {
+                    let Some(record) = wal.suffix_record()? else {
+                        break;
+                    };
+                    record
+                }
             };
             offset = wal.position();
             let LogRecord::ResidentInstall { owner, images } = install else {
@@ -207,7 +212,12 @@ impl Replay {
                 return Ok(start);
             }
             self.last_owner = owner.get();
-            if offset == wal.end() {
+            let outcome = if offset == wal.end() {
+                None
+            } else {
+                wal.suffix_record()?
+            };
+            let Some(outcome) = outcome else {
                 self.seal = Some(LogRecord::ResidentOutcome {
                     owner,
                     commit: None,
@@ -215,12 +225,12 @@ impl Replay {
                 });
                 self.apply(owner, None, input, undo)?;
                 break;
-            }
+            };
             let LogRecord::ResidentOutcome {
                 owner: actual,
                 commit,
                 digest: actual_digest,
-            } = wal.record()?
+            } = outcome
             else {
                 return Err(Invalid("missing interior outcome"));
             };
