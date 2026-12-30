@@ -156,13 +156,23 @@ returns `Busy`. An ordinary commit can join an accepted leader. A shared
 checkpoints; release it before requesting maintenance. An unwind with the
 exclusive gate held fences the shared handle until reopen.
 
+To avoid racing each new group for an idle window, a shared caller can use
+`commit_after_drain(writes, budget, timeout)`. One request reserves the next
+turn. New access guards, commits and competing maintenance requests get
+`Busy`. Existing guards retain their rights until released. The request
+waits for them and any remaining group, then plans against the resulting
+state. It holds no preparation slot or installer identity while waiting.
+`WaitTimeout` releases the turn without dispatch or copying. The timeout
+does not bound maintenance or the accepted write. A pinned retired epoch
+can still cause `EpochPressure`.
+
 Shared `reader()` and `snapshot()` views pin their original epoch without
-holding the gate. New views can pin the idle epoch throughout a WAL-only
+holding the gate. New views can enter during drain, throughout a WAL-only
 checkpoint and while rotation validates and stages a successor. Rotation
 closes this read path before selector publication, or on staging failure
 or unwind. New views return `Busy` during the switch. After rotation the
-view stays readable, but a conditional
-commit returns `SerializationFailure` before preparation, even when the
+view stays readable, but a conditional commit returns `SerializationFailure`
+before preparation, even when the
 visible cut did not change. The successor has its own certification history.
 
 Ordinary commits do not run maintenance. `RotationRequired` means rotation

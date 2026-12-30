@@ -425,6 +425,7 @@ fn losing_the_worker_before_installation_does_not_leave_a_busy_handle() {
 }
 
 mod certification;
+mod drain;
 mod isolation;
 mod pressure;
 mod pruning;

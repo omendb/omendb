@@ -10,7 +10,7 @@ mod pressure;
 pub use pressure::{ResidentEpochUsage, ResidentPressure, ResidentReaders, ResidentWriterUsage};
 mod redo;
 mod shared;
-pub use shared::SharedResidentDatabase;
+pub use shared::{ResidentAccess, SharedResidentDatabase};
 mod spill;
 mod wait;
 pub use wait::{ResidentRecheck, ResidentWait};
@@ -110,7 +110,7 @@ impl Default for ResidentLimits {
 pub enum ResidentError {
     #[error("resident transaction cancelled before commit")]
     Cancelled,
-    #[error("resident write intent wait timed out")]
+    #[error("resident admission wait timed out")]
     WaitTimeout,
     #[error("a resident object read by this snapshot has changed")]
     SerializationFailure,

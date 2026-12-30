@@ -29,6 +29,41 @@ pub struct ResidentWait<'a> {
 }
 
 impl ResidentDatabase {
+    // Exclusive access prevents another dispatch after the idle check.
+    // Worker completion and fencing already notify this condition after
+    // changing the predicate. This caller has its own single turn grant,
+    // not one of the key waiters' slots.
+    pub(super) fn wait_for_idle(
+        &self,
+        start: Instant,
+        timeout: Duration,
+    ) -> Result<(), ResidentError> {
+        let waits = &self.core.waits;
+        let mut parked = waits.parked.lock().map_err(|_| ResidentError::Fenced)?;
+        loop {
+            self.core
+                .admission
+                .ensure_read_admission()
+                .map_err(|_| ResidentError::Fenced)?;
+            match self.require_idle() {
+                Err(ResidentError::Busy) => {}
+                result => return result,
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(ResidentError::WaitTimeout);
+            }
+            let expired;
+            (parked, expired) = waits
+                .changed
+                .wait_timeout(parked, remaining)
+                .map_err(|_| ResidentError::Fenced)?;
+            if expired.timed_out() {
+                return Err(ResidentError::WaitTimeout);
+            }
+        }
+    }
+
     pub fn waiter(&self) -> ResidentWait<'_> {
         ResidentWait {
             db: self,
