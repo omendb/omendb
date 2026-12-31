@@ -53,8 +53,11 @@ The digest is independent of the frame CRC32Cs: repeating that CRC over
 complete frames would not distinguish equal-length replacements. This
 checks consistency, not authenticity. Open rejects a frame larger than
 the maximum installation before allocating its payload or trimming a
-torn tail. These bounds limit WAL scratch space, not the replay page map
-or the number of bytes read.
+torn tail. The resident reader reuses scratch for frames up to 64 KiB.
+For larger installations it hashes the original frame, verifies its CRC and
+compacts the images in the same allocation. Reading the outcome no longer
+keeps a separate frame-sized scratch allocation alive. These bounds limit
+WAL scratch space, not the replay page map or the number of bytes read.
 
 Restart requires the selected base, including for a new empty store. It
 never promotes a scratch build or silently falls back to an older base.

@@ -9,6 +9,7 @@
 //! validate it before using the length to classify an incomplete final append.
 
 use super::{CommitSeq, Lsn, StorageObjectId, TxnId};
+use std::borrow::Cow;
 
 const LOG_FORMAT_VERSION: u16 = 2;
 const HEADER_CHECKSUM_OFFSET: usize = 8;
@@ -323,7 +324,7 @@ fn next_frame(bytes: &[u8], offset: &mut usize) -> Result<ParsedLogRecord, LogPa
     let header = rest.get(..RECORD_HEADER_SIZE).ok_or(Incomplete)?;
     let total = frame_size(header).ok_or(Corrupt)?;
     let frame = rest.get(..total).ok_or(Incomplete)?;
-    let record = decode_complete_record(frame).ok_or(Corrupt)?;
+    let record = decode_complete_record(Cow::Borrowed(frame)).ok_or(Corrupt)?;
     *offset += total;
     Ok(ParsedLogRecord {
         record,
@@ -388,7 +389,7 @@ fn encode_commit_payload(decision: CommitDecision) -> Vec<u8> {
     payload
 }
 
-pub(super) fn decode_complete_record(frame: &[u8]) -> Option<LogRecord> {
+pub(super) fn decode_complete_record(frame: Cow<'_, [u8]>) -> Option<LogRecord> {
     if frame_size(frame.get(..RECORD_HEADER_SIZE)?)? != frame.len() {
         return None;
     }
@@ -405,10 +406,20 @@ pub(super) fn decode_complete_record(frame: &[u8]) -> Option<LogRecord> {
             let txn = read_u64(payload, 0)?;
             (payload.len() == 8).then_some(LogRecord::Abort(TxnId::new(txn)))
         }
-        4 => Some(LogRecord::ResidentInstall {
-            owner: TxnId::new(read_u64(payload, 0)?),
-            images: payload[8..].to_vec(),
-        }),
+        4 => {
+            let owner = TxnId::new(read_u64(payload, 0)?);
+            let start = RECORD_HEADER_SIZE + 8;
+            let images = match frame {
+                Cow::Borrowed(bytes) => bytes[start..payload_end].to_vec(),
+                Cow::Owned(mut bytes) => {
+                    // Keep the verified allocation across the outcome read.
+                    bytes.copy_within(start..payload_end, 0);
+                    bytes.truncate(payload_end - start);
+                    bytes
+                }
+            };
+            Some(LogRecord::ResidentInstall { owner, images })
+        }
         5 if payload.len() == 20 => {
             let csn = read_u64(payload, 8)?;
             Some(LogRecord::ResidentOutcome {

@@ -4,7 +4,10 @@
 use super::*;
 use crate::vnext::log::{RECORD_HEADER_SIZE, decode_complete_record, frame_size};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufReader, Take};
+
+const SCRATCH_LIMIT: usize = 64 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -115,19 +118,19 @@ impl SegmentReader {
             return Ok(());
         }
         while self.offset < end {
-            let n = (end - self.offset).min(64 * 1024);
+            let n = (end - self.offset).min(SCRATCH_LIMIT);
             self.scratch.resize(n, 0);
             self.input.read_exact(&mut self.scratch)?;
-            self.consume();
+            self.hash_scratch();
+            self.offset += n;
         }
         Ok(())
     }
 
-    fn consume(&mut self) {
+    fn hash_scratch(&mut self) {
         if let Some(hash) = &mut self.anchor {
             hash.update(&self.scratch);
         }
-        self.offset += self.scratch.len();
     }
 
     /// None means an incomplete frame. Stop at the last verified offset.
@@ -153,9 +156,18 @@ impl SegmentReader {
             .read_exact(&mut self.scratch[RECORD_HEADER_SIZE..])?;
         #[cfg(test)]
         FRAME_CHECKS.set(FRAME_CHECKS.get() + 1);
-        let record =
-            decode_complete_record(&self.scratch).ok_or_else(|| corrupt("invalid WAL frame"))?;
-        self.consume();
+        // Hash the original framing before the decoder can compact an
+        // owned installation. A decode error invalidates the entire scan.
+        self.hash_scratch();
+        // Only captured resident prefixes carry an anchor. Keep reusing
+        // scratch for ordinary mutation streams and small resident frames.
+        let bytes = if self.anchor.is_some() && size > SCRATCH_LIMIT {
+            Cow::Owned(std::mem::take(&mut self.scratch))
+        } else {
+            Cow::Borrowed(self.scratch.as_slice())
+        };
+        let record = decode_complete_record(bytes).ok_or_else(|| corrupt("invalid WAL frame"))?;
+        self.offset += size;
         Ok(Some(record))
     }
 
@@ -175,4 +187,45 @@ impl SegmentReader {
     pub(in crate::vnext) fn record(&mut self) -> io::Result<LogRecord> {
         self.scan()?.ok_or_else(|| corrupt("incomplete WAL frame"))
     }
+}
+
+#[test]
+fn large_install_keeps_the_verified_allocation_across_the_outcome_read() {
+    use crate::vnext::{TxnId, ids::test_incarnation};
+
+    let store = test_incarnation(7);
+    let owner = TxnId::new(1);
+    let images: Vec<_> = (0..SCRATCH_LIMIT).map(|i| i as u8).collect();
+    let outcome = LogRecord::ResidentOutcome {
+        owner,
+        commit: None,
+        digest: crc32c::crc32c(&images),
+    };
+    let install = LogRecord::ResidentInstall { owner, images };
+    let frame = install.to_bytes().unwrap();
+    let mut bytes = encode_wal_header(store, 0).to_vec();
+    bytes.extend_from_slice(&frame);
+    let crossing = bytes.len();
+    bytes.extend_from_slice(&outcome.to_bytes().unwrap());
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&bytes).unwrap();
+    file.rewind().unwrap();
+    let end = bytes.len() as u64;
+    let mut reader =
+        SegmentReader::open(file, Path::new("test"), store, 0, end, end, Some(end)).unwrap();
+    reader.begin_recovery();
+    reader.scratch = Vec::with_capacity(frame.len());
+    let original = reader.scratch.as_ptr();
+    let record = reader.record().unwrap();
+    assert_eq!(
+        reader.anchor().unwrap(),
+        <[u8; 32]>::from(Sha256::digest(&bytes[..crossing]))
+    );
+    assert_eq!(reader.suffix_record().unwrap(), Some(outcome));
+    assert_eq!(reader.verified_end().unwrap(), end);
+    assert_eq!(record, install);
+    let LogRecord::ResidentInstall { images, .. } = record else {
+        unreachable!()
+    };
+    assert_eq!(images.as_ptr(), original);
 }
