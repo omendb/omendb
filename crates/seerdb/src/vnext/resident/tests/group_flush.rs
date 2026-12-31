@@ -133,7 +133,7 @@ fn paused_with_limits(
     mpsc::Sender<()>,
 ) {
     let store = reacquire(path);
-    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
     let (reached, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     let device = Arc::new(PausedWal {

@@ -106,8 +106,21 @@ impl Default for ResidentLimits {
     }
 }
 
+/// A trusted lower bound retained independently of the store. Valid only
+/// for one unforked store history. This is not a digest or a commit vote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentRecoveryFloor {
+    pub store: StoreIncarnation,
+    pub cut: CommitSeq,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentError {
+    #[error("resident recovery reached {recovered:?}, below required prefix {required:?}")]
+    RecoveryBehind {
+        required: CommitSeq,
+        recovered: CommitSeq,
+    },
     #[error("resident transaction cancelled before commit")]
     Cancelled,
     #[error("resident admission wait timed out")]
@@ -455,8 +468,30 @@ impl ResidentDatabase {
     }
 
     pub fn open_with_limits(path: &Path, limits: ResidentLimits) -> Result<Self, ResidentError> {
-        let store = StoreDirectory::open(path, None)?;
-        let (wal, undo, recovered) = redo::open_epoch(&store)?;
+        Self::recover_store(StoreDirectory::open(path, None)?, CommitSeq::new(0), limits)
+    }
+
+    /// Require recovery through an independently recorded visible cut.
+    /// A wrong store or shorter prefix is refused before tail repair or
+    /// reclamation. Do not retry without the floor after a refusal.
+    pub fn open_at_least(
+        path: &Path,
+        floor: ResidentRecoveryFloor,
+        limits: ResidentLimits,
+    ) -> Result<Self, ResidentError> {
+        Self::recover_store(
+            StoreDirectory::open(path, Some(floor.store))?,
+            floor.cut,
+            limits,
+        )
+    }
+
+    fn recover_store(
+        store: StoreDirectory,
+        minimum: CommitSeq,
+        limits: ResidentLimits,
+    ) -> Result<Self, ResidentError> {
+        let (wal, undo, recovered) = redo::open_epoch(&store, minimum)?;
         Self::assemble(undo, Arc::new(wal), recovered, limits)
     }
 
@@ -470,7 +505,18 @@ impl ResidentDatabase {
     /// Limit encoded copy bytes including the successor WAL and undo files.
     pub fn recycle_with_budget(path: &Path, bytes: u64) -> Result<CommitSeq, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
-        redo::recycle(&store, bytes)
+        redo::recycle(&store, CommitSeq::new(0), bytes)
+    }
+
+    /// Apply the same independent lower bound as [Self::open_at_least]
+    /// before offline recovery can repair or replace an epoch.
+    pub fn recycle_at_least(
+        path: &Path,
+        floor: ResidentRecoveryFloor,
+        bytes: u64,
+    ) -> Result<CommitSeq, ResidentError> {
+        let store = StoreDirectory::open(path, Some(floor.store))?;
+        redo::recycle(&store, floor.cut, bytes)
     }
 
     fn assemble(
@@ -798,6 +844,15 @@ impl ResidentSnapshot<'_> {
 impl ResidentReader<'_> {
     pub fn cut(&self) -> CommitSeq {
         *self.lease
+    }
+
+    /// Bind this reader's visible prefix to its store, not to a recyclable
+    /// WAL segment. The caller is responsible for independent retention.
+    pub fn recovery_floor(&self) -> ResidentRecoveryFloor {
+        ResidentRecoveryFloor {
+            store: self.core.undo.store(),
+            cut: self.cut(),
+        }
     }
 
     fn object(&self, id: StorageObjectId) -> Result<Option<&Object>, ResidentError> {

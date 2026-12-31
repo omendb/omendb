@@ -82,7 +82,8 @@ pub use recovery::{RecoveredTransaction, RecoveryAssembler, RecoveryError};
 pub use resident::{
     ResidentAccess, ResidentDatabase, ResidentEpochUsage, ResidentError, ResidentLimits,
     ResidentPressure, ResidentRange, ResidentReader, ResidentReaders, ResidentRecheck,
-    ResidentSnapshot, ResidentWait, ResidentWrite, ResidentWriterUsage, SharedResidentDatabase,
+    ResidentRecoveryFloor, ResidentSnapshot, ResidentWait, ResidentWrite, ResidentWriterUsage,
+    SharedResidentDatabase,
 };
 pub use runtime_admission::{
     CheckpointAdmission, CommitAdmission, RuntimeAdmission, RuntimeAdmissionError,

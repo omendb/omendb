@@ -6,6 +6,7 @@ use crate::vnext::{segment_log::segment_path, store::WAL_DIRECTORY_NAME};
 
 pub(in crate::vnext::resident) fn recycle(
     store: &StoreDirectory,
+    minimum: CommitSeq,
     budget: u64,
 ) -> Result<CommitSeq, ResidentError> {
     let (
@@ -13,7 +14,7 @@ pub(in crate::vnext::resident) fn recycle(
         Recovered {
             state, arena, undo, ..
         },
-    ) = open_selected(store)?;
+    ) = open_selected(store, minimum)?;
     validate_map(&state)?;
     reclaim(&wal)?;
     let cut = state.cut;

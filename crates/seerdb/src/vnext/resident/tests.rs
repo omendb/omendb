@@ -162,7 +162,7 @@ fn file_sync_alone_never_publishes_a_new_row_or_index() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
     let wal = Arc::new(wal);
     let (synced, wait) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
@@ -444,7 +444,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     drop(db);
     let store = reacquire(dir.path());
-    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
     let device = Arc::new(RefuseOnce {
         wal,
         expected: Layout::Standard.growth(MAX_INSTALLS - 1, FRAMES - 1),
@@ -684,7 +684,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     drop(db);
 
     let store = reacquire(dir.path());
-    let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+    let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
     let wal = Arc::new(wal);
     let cancel = Arc::new(AtomicBool::new(false));
     let device = CancelAfterInstall {
@@ -919,7 +919,7 @@ fn crash_child() {
         db
     } else {
         let store = reacquire(path);
-        let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+        let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
         let wal = Arc::new(wal);
         if point == "replay" {
             exit(42);
@@ -1144,7 +1144,7 @@ fn recovery_reads_without_growth_and_fences_only_ambiguous_seals() {
     let installed = fs::read(&file).unwrap();
     let open = |point: &str| {
         let store = reacquire(path);
-        let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+        let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
         let device = CrashWal {
             inner: Arc::new(wal),
             point: point.into(),

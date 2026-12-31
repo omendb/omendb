@@ -60,9 +60,24 @@ Restart requires the selected base, including for a new empty store. It
 never promotes a scratch build or silently falls back to an older base.
 The selected WAL segment is mandatory. Its checkpoint anchor detects a
 missing covered prefix, but an intact earlier store or a cleanly removed
-suffix beyond the anchor can look like a valid earlier end. The resident
-path has no independent witness of acknowledged progress. Process-loss
-tests do not establish protection against media rollback.
+suffix beyond the anchor can look like a valid earlier end. Ordinary
+`open` and `recycle` have no independent evidence of later progress.
+
+`ResidentReader::recovery_floor()` pairs its visible commit sequence with
+the store incarnation. A caller that retains this pair independently must
+supply its highest trusted cut on every recovery path, including offline
+maintenance. Use `ResidentDatabase::open_at_least` or `recycle_at_least`.
+A foreign store fails identity validation. If the verified checkpoint and
+WAL recover fewer commits, `RecoveryBehind` reports both cuts before
+trimming either torn tail, sealing an abort or reclaiming files. Stop for
+loss recovery rather than retrying without the floor. A pending installation
+without a committed outcome never advances the recovered cut.
+
+This check assumes a single unforked history. A floor survives epoch rotation
+but cannot distinguish divergent copies with the same identity and cut, or
+detect loss above the retained cut. SeerDB neither stores the floor externally
+nor waits for it before ACK. Process-loss tests do not establish protection
+against media rollback.
 
 Checkpointing reuses unchanged page images and writes changed pages out of
 place in `resident.images`. The arena has 1,024 slots: enough for a complete

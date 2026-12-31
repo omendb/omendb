@@ -149,6 +149,37 @@ pub struct UndoStore {
     _lease: Arc<ComponentLease>,
 }
 
+// Exclusive recovery may inspect the complete prefix but must not repair
+// the original file until WAL replay has checked the caller's lower bound.
+pub(super) struct ScannedUndo {
+    undo: UndoStore,
+    torn: bool,
+}
+
+impl std::borrow::Borrow<UndoStore> for ScannedUndo {
+    fn borrow(&self) -> &UndoStore {
+        &self.undo
+    }
+}
+
+impl ScannedUndo {
+    pub(super) fn finish(mut self) -> Result<UndoStore, UndoStoreError> {
+        if self.torn {
+            let state = self
+                .undo
+                .state
+                .get_mut()
+                .map_err(|_| UndoStoreError::Poisoned)?;
+            repair_tail(
+                &state.file,
+                boundary(&state.index).end,
+                self.undo.sync_class,
+            )?;
+        }
+        Ok(self.undo)
+    }
+}
+
 pub(super) fn epoch_path(dir: &std::path::Path, epoch: u32) -> std::path::PathBuf {
     if epoch == 0 {
         dir.join(super::store::UNDO_FILE_NAME)
@@ -224,24 +255,16 @@ impl UndoStore {
     /// synchronized before returning. The scan builds the version index with
     /// 64 KiB of read-ahead and decodes one frame at a time.
     pub fn open(store: &StoreDirectory, sync_class: SyncClass) -> Result<Self, UndoStoreError> {
-        Self::open_bounded(store, sync_class, None)
+        Self::scan_epoch(store, sync_class, None, 0, &mut |_, _, _| Ok(()))?.finish()
     }
 
-    pub(super) fn open_bounded(
-        store: &StoreDirectory,
-        sync_class: SyncClass,
-        limits: Option<UndoLimits>,
-    ) -> Result<Self, UndoStoreError> {
-        Self::open_epoch(store, sync_class, limits, 0, &mut |_, _, _| Ok(()))
-    }
-
-    pub(super) fn open_epoch(
+    pub(super) fn scan_epoch(
         store: &StoreDirectory,
         sync_class: SyncClass,
         limits: Option<UndoLimits>,
         epoch: u32,
         visit: &mut Visitor<'_>,
-    ) -> Result<Self, UndoStoreError> {
+    ) -> Result<ScannedUndo, UndoStoreError> {
         let lease = Arc::new(store.claim(StoreComponent::Undo)?);
         let incarnation = lease.incarnation();
         let path = epoch_path(lease.directory(), epoch);
@@ -278,16 +301,15 @@ impl UndoStore {
 
         let length = file.metadata().map_err(open_error)?.len();
         let index = scan_frames(&mut file, length, limits, visit)?;
-        let end_offset = boundary(&index).end;
-        if end_offset < length {
-            repair_tail(&file, end_offset, sync_class)?;
-        } else {
-            sync_file_all(&file, sync_class).map_err(open_error)?;
-        }
-        file.seek(SeekFrom::Start(end_offset)).map_err(open_error)?;
+        let end = boundary(&index).end;
+        let torn = end < length;
+        // Replay borrows the store's durable watermark before it can
+        // authorize truncation. Stabilize the scanned prefix first.
+        sync_file_all(&file, sync_class).map_err(open_error)?;
+        file.seek(SeekFrom::Start(end)).map_err(open_error)?;
         let durable = u64::try_from(index.len()).map_err(|_| UndoStoreError::VersionIdExhausted)?;
 
-        Ok(Self {
+        let undo = Self {
             store: incarnation,
             sync_class,
             state: Mutex::new(UndoState {
@@ -300,7 +322,8 @@ impl UndoStore {
             #[cfg(test)]
             reservation_ceiling: AtomicU64::new(u64::MAX),
             _lease: lease,
-        })
+        };
+        Ok(ScannedUndo { undo, torn })
     }
 
     #[cfg(target_os = "macos")]

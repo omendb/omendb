@@ -362,6 +362,7 @@ fn checked_payload(
 
 fn open_selected(
     store: &StoreDirectory,
+    minimum: CommitSeq,
 ) -> Result<(SegmentedFileLogDevice, Recovered<UndoStore>), ResidentError> {
     let bytes = manifest(store.directory())?;
     let (layout, mut input) = checked_payload(&bytes, store.incarnation())?;
@@ -375,8 +376,28 @@ fn open_selected(
         epoch,
         layout.max_frame(),
         |wal, prefix| {
-            recover(layout, wal, prefix, |_, visit| {
-                UndoStore::open_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
+            let Recovered {
+                state,
+                floor,
+                arena,
+                undo,
+            } = recover(layout, wal, prefix, |_, visit| {
+                UndoStore::scan_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
+            })?;
+            if state.cut < minimum {
+                return Err(ResidentError::RecoveryBehind {
+                    required: minimum,
+                    recovered: state.cut,
+                });
+            }
+            let undo = undo.finish()?;
+            #[cfg(test)]
+            tests::checkpoint::stage("undo-repaired");
+            Ok(Recovered {
+                state,
+                floor,
+                arena,
+                undo,
             })
         },
     )
@@ -384,13 +405,14 @@ fn open_selected(
 
 pub(in crate::vnext::resident) fn open_epoch(
     store: &StoreDirectory,
+    minimum: CommitSeq,
 ) -> Result<(SegmentedFileLogDevice, UndoStore, EpochStart), ResidentError> {
     let (
         wal,
         Recovered {
             state, floor, undo, ..
         },
-    ) = open_selected(store)?;
+    ) = open_selected(store, minimum)?;
     Ok((wal, undo, EpochStart::Reopen(state, floor)))
 }
 

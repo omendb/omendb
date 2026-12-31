@@ -1332,6 +1332,111 @@ fn checkpoint_binds_covered_wal_content_not_just_valid_frame_lengths() {
 }
 
 #[test]
+fn independent_floor_rejects_lost_decisions_before_either_tail_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    let earlier = db.reader().recovery_floor();
+    db.checkpoint().unwrap();
+    let wal = path.join("wal/wal-00000000.seg");
+    let undo = undo_store::epoch_path(path, 0);
+    let prior = fs::read(&wal).unwrap();
+    update(&db);
+    let acknowledged = db.reader().recovery_floor();
+    assert_eq!(acknowledged.cut.get(), 2);
+    drop(db);
+    let complete = fs::read(&wal).unwrap();
+    let history = fs::read(&undo).unwrap();
+    let scratch = path.join("resident.build");
+    fs::write(&scratch, b"unselected").unwrap();
+
+    let open = |floor| {
+        after_release(|| ResidentDatabase::open_at_least(path, floor, ResidentLimits::default()))
+    };
+    let recycle =
+        || after_release(|| ResidentDatabase::recycle_at_least(path, acknowledged, u64::MAX));
+    // A clean earlier end, a torn installation, or a missing outcome.
+    // Neither the installation nor its durable undo proves a commit.
+    for end in [prior.len(), prior.len() + 3, complete.len() - 1] {
+        let lost = &complete[..end];
+        let torn = [history.as_slice(), b"bad"].concat();
+        fs::write(&wal, lost).unwrap();
+        fs::write(&undo, &torn).unwrap();
+        let refused = |error| {
+            assert!(
+                matches!(error,
+                    ResidentError::RecoveryBehind { required, recovered }
+                    if required == acknowledged.cut && recovered == earlier.cut
+                ),
+                "{error:?}"
+            )
+        };
+        refused(open(acknowledged).err().unwrap());
+        refused(recycle().unwrap_err());
+        assert_eq!(fs::read(&wal).unwrap(), lost);
+        assert_eq!(fs::read(&undo).unwrap(), torn);
+        assert_eq!(fs::read(&scratch).unwrap(), b"unselected");
+    }
+
+    // Restore the committed suffix. A matching floor permits normal repair.
+    fs::write(&wal, &complete).unwrap();
+    let db = open(acknowledged).unwrap();
+    assert_eq!(fs::read(&undo).unwrap(), history);
+    assert!(!scratch.exists());
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
+    );
+    drop(db);
+    // A crash between repairs must leave the same complete decision.
+    let torn_wal = [complete.as_slice(), b"bad"].concat();
+    fs::write(&wal, &torn_wal).unwrap();
+    fs::write(&undo, [history.as_slice(), b"bad"].concat()).unwrap();
+    crash(path, "replay-undo-repaired");
+    assert_eq!(fs::read(&undo).unwrap(), history);
+    assert_eq!(fs::read(&wal).unwrap(), torn_wal);
+    assert_eq!(recycle().unwrap(), acknowledged.cut);
+    let db = open(earlier).unwrap();
+    assert_eq!(db.reader().recovery_floor(), acknowledged);
+    db.commit(&[put(ROWS, b"r", b"after")]).unwrap();
+    drop(db);
+    assert_eq!(open(acknowledged).unwrap().snapshot().cut().get(), 3);
+}
+
+#[test]
+fn a_clean_uncovered_loss_needs_an_independent_same_store_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let wal = path.join("wal/wal-00000000.seg");
+    let prior = fs::read(&wal).unwrap();
+    seed(&db);
+    let floor = db.reader().recovery_floor();
+    drop(db);
+    let foreign = tempfile::tempdir().unwrap();
+    let other = ResidentDatabase::create(foreign.path()).unwrap();
+    seed(&other);
+    drop(other);
+    assert!(matches!(
+        after_release(|| ResidentDatabase::open_at_least(
+            foreign.path(),
+            floor,
+            ResidentLimits::default()
+        )),
+        Err(ResidentError::Store(StoreError::ForeignIncarnation { .. }))
+    ));
+    fs::write(&wal, prior).unwrap();
+    assert!(matches!(
+        after_release(|| ResidentDatabase::open_at_least(path, floor, ResidentLimits::default())),
+        Err(ResidentError::RecoveryBehind { .. })
+    ));
+    // With no independent evidence, the empty store is indistinguishable
+    // from a legitimate process exit immediately after creation.
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 0);
+}
+
+#[test]
 fn selected_base_is_mandatory_and_pins_its_wal_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
