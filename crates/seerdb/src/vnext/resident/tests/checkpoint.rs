@@ -578,6 +578,104 @@ fn interrupted_replacement_selects_old_or_complete_new_and_replays_suffix() {
 }
 
 #[test]
+fn equal_wal_bytes_validate_each_uncovered_undo_frame_once() {
+    // Each installation/outcome pair costs 128 bytes plus 32 per object
+    // and one image per changed leaf. Both schedules log 128 images.
+    let mut lengths = Vec::new();
+    for (installs, objects) in [(128, 1), (64, 6)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        for n in 0..installs {
+            let leaves = if n == 0 {
+                objects
+            } else if objects == 6 && n <= 59 {
+                2
+            } else {
+                1
+            };
+            let value = [n as u8];
+            let writes: Vec<_> = (1..=leaves)
+                .map(|id| put(StorageObjectId::new(id), b"k", &value))
+                .collect();
+            db.commit(&writes).unwrap();
+        }
+        drop(db);
+        lengths.push(
+            fs::metadata(path.join("wal/wal-00000000.seg"))
+                .unwrap()
+                .len(),
+        );
+        let wal_checks = &crate::vnext::segment_log::FRAME_CHECKS;
+        wal_checks.set(0);
+        undo_store::FRAME_CHECKS.set(0);
+        let db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().cut().get(), installs);
+        assert_eq!(wal_checks.get(), 1 + 2 * installs as usize);
+        let frames = 128 - objects as usize;
+        assert_eq!(
+            db.core.undo.durable_version().unwrap().get() as usize,
+            frames
+        );
+        assert_eq!(undo_store::FRAME_CHECKS.get(), frames);
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"k").unwrap(),
+            Some(vec![installs as u8 - 1])
+        );
+    }
+    assert_eq!(lengths[0], lengths[1]);
+}
+
+#[test]
+fn replay_suffix_cannot_borrow_the_rollback_seed_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let keys: Vec<_> = (0..MAX_WRITES as u8).map(|i| [i]).collect();
+    let writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, b"x")).collect();
+    db.commit(&writes).unwrap();
+    db.rotate(u64::MAX).unwrap();
+    for _ in 0..MAX_INSTALLS {
+        db.commit(&writes).unwrap();
+    }
+    drop(db);
+
+    let count = MAX_INSTALLS as usize * MAX_WRITES;
+    undo_store::FRAME_CHECKS.set(0);
+    let db = reopen(path).unwrap();
+    assert_eq!(undo_store::FRAME_CHECKS.get(), count);
+    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS + 1);
+    let undo = undo_store::epoch_path(path, 1);
+    let len = fs::metadata(&undo).unwrap().len();
+    let record = db.core.undo.get(VersionId::new(count as u64)).unwrap();
+    db.core.undo.append(&record).unwrap();
+    drop(db);
+    let extra = fs::metadata(&undo).unwrap().len();
+    assert!(extra > len);
+    assert!(matches!(
+        reopen(path),
+        Err(ResidentError::Undo(UndoStoreError::Corruption(
+            "excess resident undo suffix"
+        )))
+    ));
+    assert_eq!(fs::metadata(&undo).unwrap().len(), extra);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&undo)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let mut db = reopen(path).unwrap();
+    db.rotate(u64::MAX).unwrap();
+    db.commit(&[put(ROWS, &[0], b"next")]).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().snapshot().lookup(ROWS, &[0]).unwrap(),
+        Some(b"next".to_vec())
+    );
+}
+
+#[test]
 fn rollback_seed_and_covered_overflow_share_one_frame_pass() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -648,7 +746,9 @@ fn rollback_seed_and_covered_overflow_share_one_frame_pass() {
     db.commit(&[put(ROWS, b"s", b"last")]).unwrap();
     drop(db);
     crash(path, "replay");
+    undo_store::FRAME_CHECKS.set(0);
     let db = reopen(path).unwrap();
+    assert_eq!(undo_store::FRAME_CHECKS.get(), count + 2);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"s").unwrap(),
         Some(b"last".to_vec())

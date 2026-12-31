@@ -76,11 +76,18 @@ from changing the value recovered after an abort.
 Open checks the digest at both the rollback seed and the selected cut,
 along with covered overflow dependencies, during the undo index scan.
 The scan uses a 64 KiB read buffer and reuses one frame buffer. It still
-decodes and hashes every complete frame. WAL replay rereads later undo
-records by ID because their overflow pages may not exist in the selected
-map. Live checkpoint and rotation revalidate the prefix in one pass,
-reading at most 64 KiB per lock acquisition and checking records after
-releasing the lock. Work still grows with the covered history.
+decodes and hashes every complete frame. For frames beyond the map, it
+keeps only the running digest, owner, install identity and optional overflow
+checksum. Replay checks these against each installation and its preceding
+page state, including overflow pages introduced after the map. This avoids
+a second undo read without retaining inline values. The temporary list
+is limited to 32 entries per remaining installation (4,096 at most),
+including any unreferenced final batch.
+
+Live checkpoint and rotation revalidate the prefix in one pass, reading
+at most 64 KiB per lock acquisition and checking records after releasing
+the lock. They read later frames by ID against the live index. Work still
+grows with the covered history.
 
 The in-memory undo index keeps each frame's end offset and running digest
 from append or open. An indexed read uses the preceding boundary to locate

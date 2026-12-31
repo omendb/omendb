@@ -7,6 +7,7 @@ use super::*;
 use crate::vnext::segment_log::SegmentReader;
 use ResidentError::Invalid;
 pub(super) use checkpoint::{checkpoint, initialize, open_epoch, reclaim, recycle};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use undo_store::UndoDigest;
 
@@ -173,6 +174,53 @@ fn number(input: &mut &[u8]) -> Result<u64, ResidentError> {
     ))
 }
 
+// Startup scans undo before replay has the pages and owner boundaries
+// needed to validate the suffix. Keep only those checks, not inline values.
+#[derive(Clone, Copy)]
+struct UndoCheck {
+    digest: UndoDigest,
+    owner: RecordOwner,
+    identity: Option<InstallIdentity>,
+    overflow: Option<u32>,
+}
+
+impl UndoCheck {
+    fn new(record: &MvccRecord, digest: UndoDigest) -> Self {
+        Self {
+            digest,
+            owner: record.owner(),
+            identity: record.install_identity(),
+            overflow: match record.value() {
+                MvccValue::Overflow(checksum) => Some(*checksum),
+                _ => None,
+            },
+        }
+    }
+}
+
+struct History<U> {
+    undo: U,
+    covered: u64,
+    suffix: Vec<UndoCheck>,
+}
+
+impl<U: Borrow<UndoStore>> History<U> {
+    // Live maintenance scans only through the map, so it must read the
+    // suffix from the file and check it against the live index.
+    fn check(&self, version: VersionId) -> Result<UndoCheck, UndoStoreError> {
+        if !self.suffix.is_empty() {
+            let index = (version.get() - self.covered - 1) as usize;
+            return self
+                .suffix
+                .get(index)
+                .copied()
+                .ok_or(UndoStoreError::MissingVersion(version));
+        }
+        let (record, digest) = self.undo.borrow().read_indexed(version)?;
+        Ok(UndoCheck::new(&record, digest))
+    }
+}
+
 impl Replay {
     // Pairs are adjacent. At a temporary boundary pin a crossing
     // installation from its first byte; only startup can declare a loser.
@@ -181,10 +229,10 @@ impl Replay {
         wal: &mut SegmentReader,
         mut offset: usize,
         mut crossing: Option<LogRecord>,
-        undo: &UndoStore,
+        history: &History<impl Borrow<UndoStore>>,
         terminal: bool,
     ) -> Result<usize, ResidentError> {
-        let expected = self.layout.header(undo.store());
+        let expected = self.layout.header(history.undo.borrow().store());
         while offset < wal.end() {
             let start = offset;
             // Apply the exact crossing frame checked against the anchor.
@@ -223,7 +271,7 @@ impl Replay {
                     commit: None,
                     digest,
                 });
-                self.apply(owner, None, input, undo)?;
+                self.apply(owner, None, input, history)?;
                 break;
             };
             let LogRecord::ResidentOutcome {
@@ -241,7 +289,7 @@ impl Replay {
             if commit.is_some_and(|csn| csn.get() != self.cut.get() + 1) {
                 return Err(Invalid("noncontiguous decision history"));
             }
-            self.apply(owner, commit, input, undo)?;
+            self.apply(owner, commit, input, history)?;
             if let Some(csn) = commit {
                 self.cut = csn;
             }
@@ -269,7 +317,7 @@ impl Replay {
         owner: TxnId,
         commit: Option<CommitSeq>,
         mut input: &[u8],
-        history: &UndoStore,
+        history: &History<impl Borrow<UndoStore>>,
     ) -> Result<(), ResidentError> {
         let undo = number(&mut input)?;
         let expected = undo_anchor(&mut input)?;
@@ -279,18 +327,19 @@ impl Replay {
         {
             return Err(Invalid("invalid recovery bounds"));
         }
-        if undo > history.durable_version().map_or(0, VersionId::get) {
+        let durable = history.undo.borrow().durable_version();
+        if undo > durable.map_or(0, VersionId::get) {
             return Err(Invalid("missing installation undo"));
         }
         // Every predecessor must already be independent of the live table.
         for version in self.undo + 1..=undo {
-            let (record, digest) = history.read_indexed(VersionId::new(version))?;
-            self.undo_digest = digest;
-            self.check_value(&record, |_| true)?;
-            if !matches!(record.owner(), RecordOwner::Frozen(csn) if csn <= self.cut)
-                || !record
-                    .install_identity()
-                    .is_some_and(|id| id.txn_id() < owner)
+            let check = history.check(VersionId::new(version))?;
+            self.undo_digest = check.digest;
+            if let Some(checksum) = check.overflow {
+                self.check_overflow(check.identity, checksum, |_| true)?;
+            }
+            if !matches!(check.owner, RecordOwner::Frozen(csn) if csn <= self.cut)
+                || !check.identity.is_some_and(|id| id.txn_id() < owner)
             {
                 return Err(Invalid("invalid resident history owner"));
             }
@@ -409,19 +458,29 @@ impl Replay {
     fn check_value(
         &self,
         record: &MvccRecord,
-        mut visit: impl FnMut(PageKey) -> bool,
+        visit: impl FnMut(PageKey) -> bool,
     ) -> Result<(), ResidentError> {
         if let MvccValue::Overflow(checksum) = record.value() {
-            overflow::decode(self.layout.page_bytes(), record, *checksum, |key, out| {
-                let bad = OrderedMvccReadError::InvalidOverflow;
-                if !visit(key) {
-                    return Err(bad);
-                }
-                let image = self.pages.get(&key).ok_or(bad)?;
-                out.extend_from_slice(&image.bytes);
-                Ok(())
-            })?;
+            self.check_overflow(record.install_identity(), *checksum, visit)?;
         }
+        Ok(())
+    }
+
+    fn check_overflow(
+        &self,
+        identity: Option<InstallIdentity>,
+        checksum: u32,
+        mut visit: impl FnMut(PageKey) -> bool,
+    ) -> Result<(), ResidentError> {
+        overflow::decode(self.layout.page_bytes(), identity, checksum, |key, out| {
+            let bad = OrderedMvccReadError::InvalidOverflow;
+            if !visit(key) {
+                return Err(bad);
+            }
+            let image = self.pages.get(&key).ok_or(bad)?;
+            out.extend_from_slice(&image.bytes);
+            Ok(())
+        })?;
         Ok(())
     }
 

@@ -8,7 +8,6 @@ use super::*;
 use crate::vnext::segment_log::WAL_HEADER_BYTES;
 use images::Arena;
 pub(in crate::vnext::resident) use recycle::{reclaim, recycle};
-use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 
@@ -80,14 +79,17 @@ pub(in crate::vnext::resident) fn checkpoint(
     durable_fs::fsync_dir(wal.resident_directory())?;
     let mut arena = Arena::open(layout, wal)?;
     let selected = load_map(wal, &mut prefix, &mut arena)?;
-    selected.verify_history(|n, visit| undo.visit_prefix(n, visit))?;
+    let history = selected.verify_history(|n, visit| {
+        undo.visit_prefix(n, visit)?;
+        Ok(undo)
+    })?;
     let Selected {
         mut state,
         floor,
         crossing,
         ..
     } = selected;
-    let resume = state.advance(&mut prefix, floor, crossing, undo, false)?;
+    let resume = state.advance(&mut prefix, floor, crossing, &history, false)?;
     validate_map(&state)?;
     wal.sync_through(lsn(wal, &prefix)?)?;
     check_budget(&state, 0, budget)?;
@@ -306,7 +308,7 @@ fn recover<U: Borrow<UndoStore>>(
 ) -> Result<Recovered<U>, ResidentError> {
     let mut arena = Arena::open(layout, wal)?;
     let selected = load_map(wal, prefix, &mut arena)?;
-    let undo = selected.verify_history(history)?;
+    let history = selected.verify_history(history)?;
     let Selected {
         mut state,
         floor,
@@ -314,7 +316,8 @@ fn recover<U: Borrow<UndoStore>>(
         ..
     } = selected;
     // Recovery does not publish a new checkpoint; retain the selected floor.
-    state.advance(prefix, floor, crossing, undo.borrow(), true)?;
+    state.advance(prefix, floor, crossing, &history, true)?;
+    let undo = history.undo;
     state.check_tail(undo.borrow())?;
     Ok(Recovered {
         state,
@@ -405,8 +408,10 @@ impl Selected {
     fn verify_history<T>(
         &self,
         scan: impl FnOnce(u64, &mut undo_store::Visitor<'_>) -> Result<T, UndoStoreError>,
-    ) -> Result<T, ResidentError> {
+    ) -> Result<History<T>, ResidentError> {
         let state = &self.state;
+        let mut suffix = Vec::new();
+        let remaining = MAX_INSTALLS - (state.last_owner - state.start_owner);
         let mut digest = UndoDigest::default();
         let mut rollback = digest;
         let mut seen = 0;
@@ -420,6 +425,13 @@ impl Selected {
                 state.check_value(record, |_| true).map_err(|_| {
                     UndoStoreError::Corruption("invalid checkpoint overflow dependency")
                 })?;
+            } else {
+                // Includes any unreferenced final batch. Even a malformed
+                // file cannot charge the much larger rollback seed budget.
+                if suffix.len() >= remaining as usize * MAX_WRITES {
+                    return Err(UndoStoreError::Corruption("excess resident undo suffix"));
+                }
+                suffix.push(UndoCheck::new(record, prefix));
             }
             Ok(())
         })?;
@@ -432,7 +444,11 @@ impl Selected {
         if digest != state.undo_digest {
             return Err(Invalid("checkpoint undo mismatch"));
         }
-        Ok(result)
+        Ok(History {
+            undo: result,
+            covered: state.undo,
+            suffix,
+        })
     }
 }
 

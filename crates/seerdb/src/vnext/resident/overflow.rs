@@ -69,11 +69,16 @@ pub(in crate::vnext) fn read(
     record: &MvccRecord,
     expected: u32,
 ) -> Result<Vec<u8>, OrderedMvccReadError> {
-    decode(buffer.page_size(), record, expected, |key, bytes| {
-        let pin = buffer.pin(key).map_err(BTreeError::from)?;
-        bytes.extend_from_slice(&pin.read().map_err(BTreeError::from)?);
-        Ok(())
-    })
+    decode(
+        buffer.page_size(),
+        record.install_identity(),
+        expected,
+        |key, bytes| {
+            let pin = buffer.pin(key).map_err(BTreeError::from)?;
+            bytes.extend_from_slice(&pin.read().map_err(BTreeError::from)?);
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn length(bytes: &[u8]) -> Result<usize, OrderedMvccReadError> {
@@ -89,11 +94,11 @@ pub(super) fn length(bytes: &[u8]) -> Result<usize, OrderedMvccReadError> {
 // per pin and release it before asking the buffer for the next.
 pub(super) fn decode(
     page: usize,
-    record: &MvccRecord,
+    identity: Option<InstallIdentity>,
     expected: u32,
     mut fetch: impl FnMut(PageKey, &mut Vec<u8>) -> Result<(), OrderedMvccReadError>,
 ) -> Result<Vec<u8>, OrderedMvccReadError> {
-    let id = record.install_identity().ok_or(InvalidOverflow)?;
+    let id = identity.ok_or(InvalidOverflow)?;
     if id.ordinal() as usize >= MAX_WRITES || id.txn_id().get() >= PENDING {
         return Err(InvalidOverflow);
     }
