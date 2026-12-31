@@ -178,7 +178,7 @@ fn build(
     arena.reserve_all()?;
     let undo = undo.successor(next)?;
     let wal = wal.successor(next)?;
-    undo.reserve_resident(retained.len(), history)?;
+    undo.reserve_frames(retained.len(), history)?;
     wal.reserve(SEED_BYTES)?;
     #[cfg(test)]
     tests::checkpoint::stage("reserved");

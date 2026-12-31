@@ -216,8 +216,7 @@ impl Reservation {
                 records: slots as usize * MAX_WRITES,
                 payload: core.layout.undo().payload,
             };
-            core.undo
-                .reserve_resident(future.records, future.frame_bytes())?;
+            core.undo.reserve_resident(future)?;
             *self = Self::Ready;
         }
         Ok(())

@@ -285,6 +285,17 @@ the link ends there. Older readers follow the retained immutable suffix.
 This shortens hot chains on overwrite; it does not rewrite the suffix,
 reclaim file space or reduce restart's obligation to validate the log.
 
+A retained suffix can still contain expired cuts. For live resident
+appends, the undo index also records frozen commit sequences and
+predecessor IDs. Point and range readers follow those links in memory
+past versions newer than their cut, then read and verify the candidate
+frame from the file. They still check visibility and stop at a visible
+deletion. Skipped frames are not revalidated by that lookup. Link work
+remains linear in chain depth, bounded by the epoch. No lease predates
+open or rotation within its own epoch, so the index needs links only for
+new writes (at most 4,096 entries), not for the recovered or repacked
+prefix. Retired readers keep their original index.
+
 At most two statuses remain live. Before the second member can split a
 page, the installer resolves the first member's heads and object creators
 to a terminal abort or a projected CSN above the visible cut. Retirement

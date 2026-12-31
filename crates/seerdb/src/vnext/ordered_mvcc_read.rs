@@ -193,7 +193,7 @@ impl<'a> OrderedMvccReader<'a> {
                     {
                         return Err(OrderedMvccReadError::NonDecreasingUndo { current, next });
                     }
-                    record = self.undo.get(next)?;
+                    record = self.undo.get_at(next, snapshot)?;
                     containing_undo = Some(next);
                 }
             }

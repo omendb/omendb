@@ -25,6 +25,71 @@ fn assert_files(path: &Path, epoch: u32) {
 }
 
 #[test]
+fn staggered_leases_do_not_force_a_disk_read_per_invisible_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = ResidentDatabase::create(dir.path()).unwrap();
+    let keys: Vec<_> = (0..96u8).map(|n| [n]).collect();
+    for chunk in keys.chunks(MAX_WRITES) {
+        let writes: Vec<_> = chunk.iter().map(|key| put(INDEX, key, key)).collect();
+        db.commit(&writes).unwrap();
+    }
+    let old = db.reader();
+    let mut scan = old.range_batches(INDEX, &[], &[255]).unwrap();
+    assert_eq!(scan.next().unwrap().unwrap().len(), 64);
+    db.commit(&[ResidentWrite {
+        object: INDEX,
+        key: &[80],
+        value: None,
+    }])
+    .unwrap();
+    let gap = db.reader();
+    let mut leases = Vec::new();
+    for n in 5..MAX_INSTALLS {
+        db.commit(&[put(INDEX, &[80], &n.to_le_bytes())]).unwrap();
+        leases.push(db.reader());
+    }
+    // Keep the newest cut strictly older than the predecessor being
+    // copied. Its immutable suffix still links all the expired cuts.
+    let pinned = leases.swap_remove(leases.len() - 2);
+    assert_eq!(pinned.cut().get(), MAX_INSTALLS - 2);
+    drop(leases);
+    db.commit(&[put(INDEX, &[80], b"end")]).unwrap();
+    db.trim_cache().unwrap();
+    let checks = &undo_store::FRAME_CHECKS;
+    for retired in [false, true] {
+        if retired {
+            db.rotate(u64::MAX).unwrap();
+            db.commit(&[put(INDEX, &[80], b"new")]).unwrap();
+        }
+        for (reader, expected) in [
+            (&old, Some(vec![80])),
+            (&gap, None),
+            (&pinned, Some((MAX_INSTALLS - 2).to_le_bytes().to_vec())),
+        ] {
+            checks.set(0);
+            assert_eq!(reader.lookup(INDEX, &[80]).unwrap(), expected);
+            assert_eq!(
+                checks.get(),
+                1,
+                "cut={} retired={retired}",
+                reader.cut().get()
+            );
+        }
+    }
+    checks.set(0);
+    let rest = scan.next().unwrap().unwrap();
+    assert_eq!(
+        rest,
+        keys[64..]
+            .iter()
+            .map(|key| (key.to_vec(), key.to_vec()))
+            .collect::<Vec<_>>()
+    );
+    assert!(scan.next().is_none());
+    assert_eq!(checks.get(), 1);
+}
+
+#[test]
 fn a_suspended_scan_survives_two_full_epochs_but_blocks_a_second_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

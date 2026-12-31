@@ -797,10 +797,13 @@ fn leased_reads_check_the_original_frame_even_after_epoch_retirement() {
     let mut db = ResidentDatabase::create(path).unwrap();
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
     let reader = db.reader();
-    db.commit(&[put(ROWS, b"r", b"new")]).unwrap();
+    db.commit(&[put(ROWS, b"r", b"mid")]).unwrap();
     let undo = undo_store::epoch_path(path, 0);
     let original = fs::read(&undo).unwrap();
     let stale = substitute_last_frame(&original, original.len() - undo_store::UNDO_HEADER_BYTES);
+    // The reader skips the second frame in memory but must still verify
+    // the first frame from the original file, including after ID reuse.
+    db.commit(&[put(ROWS, b"r", b"new")]).unwrap();
     let mut file = fs::OpenOptions::new().write(true).open(&undo).unwrap();
     for retired in [false, true] {
         if retired {

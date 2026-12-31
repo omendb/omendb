@@ -14,8 +14,8 @@
 
 use super::store::{ComponentLease, decode_epoch_header, encode_epoch_header};
 use super::{
-    MvccCodecError, MvccRecord, StoreComponent, StoreDirectory, StoreError, StoreIncarnation,
-    VersionId,
+    CommitSeq, MvccCodecError, MvccRecord, RecordOwner, StoreComponent, StoreDirectory, StoreError,
+    StoreIncarnation, VersionId,
 };
 use durable_fs::{SyncClass, fsync_dir_chain, sync_file_all, sync_file_data};
 use std::fs::{File, OpenOptions};
@@ -100,6 +100,30 @@ impl UndoDigest {
 struct UndoState {
     file: File,
     index: Vec<UndoFrame>,
+    // Only live resident appends need routing metadata. No snapshot can
+    // predate open or a repacked seed. Never copy values into this index.
+    links: Option<Vec<(CommitSeq, Option<VersionId>)>>,
+}
+
+impl UndoState {
+    // Follow only validated, strictly decreasing links. Even at the end
+    // of an invisible chain, read and verify the terminal frame normally.
+    fn candidate(&self, mut id: VersionId, cut: CommitSeq) -> Result<VersionId, UndoStoreError> {
+        let Some(links) = &self.links else {
+            return Ok(id);
+        };
+        let base = self.index.len() - links.len();
+        while let Some(index) = version_index(id)?.checked_sub(base) {
+            let Some(&(commit, Some(previous))) = links.get(index) else {
+                break;
+            };
+            if commit <= cut {
+                break;
+            }
+            id = previous;
+        }
+        Ok(id)
+    }
 }
 
 /// Append-only complete before-image store used by the vNext MVCC layer.
@@ -178,6 +202,7 @@ impl UndoStore {
             state: Mutex::new(UndoState {
                 file,
                 index: Vec::new(),
+                links: None,
             }),
             durable_version: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
@@ -261,7 +286,11 @@ impl UndoStore {
         Ok(Self {
             store: incarnation,
             sync_class,
-            state: Mutex::new(UndoState { file, index }),
+            state: Mutex::new(UndoState {
+                file,
+                index,
+                links: None,
+            }),
             durable_version: AtomicU64::new(durable),
             fenced: AtomicBool::new(false),
             #[cfg(test)]
@@ -278,7 +307,20 @@ impl UndoStore {
     }
 
     /// Charge only future frames beyond the validated, trimmed prefix.
-    pub(super) fn reserve_resident(&self, additional: usize, append: u64) -> io::Result<()> {
+    pub(super) fn reserve_resident(&self, future: UndoLimits) -> io::Result<()> {
+        self.reserve_frames(future.records, future.frame_bytes())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("undo state poisoned"))?;
+        state
+            .links
+            .get_or_insert_with(Vec::new)
+            .try_reserve_exact(future.records)
+            .map_err(io::Error::other)
+    }
+
+    pub(super) fn reserve_frames(&self, additional: usize, append: u64) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -357,6 +399,14 @@ impl UndoStore {
             end: end_offset,
             digest,
         });
+        if let Some(links) = &mut state.links {
+            if let RecordOwner::Frozen(commit) = record.owner() {
+                links.push((commit, record.undo_head()));
+            } else {
+                // The fast path only covers a contiguous frozen suffix.
+                links.clear();
+            }
+        }
         Ok(id)
     }
 
@@ -426,8 +476,28 @@ impl UndoStore {
         &self,
         id: VersionId,
     ) -> Result<(MvccRecord, UndoDigest), UndoStoreError> {
-        let index = version_index(id)?;
+        self.read_frame(id, None)
+    }
+
+    pub(super) fn get_at(
+        &self,
+        id: VersionId,
+        cut: CommitSeq,
+    ) -> Result<MvccRecord, UndoStoreError> {
+        self.read_frame(id, Some(cut)).map(|(record, _)| record)
+    }
+
+    fn read_frame(
+        &self,
+        id: VersionId,
+        cut: Option<CommitSeq>,
+    ) -> Result<(MvccRecord, UndoDigest), UndoStoreError> {
         let mut state = self.state.lock().map_err(|_| UndoStoreError::Poisoned)?;
+        let id = match cut {
+            Some(cut) => state.candidate(id, cut)?,
+            None => id,
+        };
+        let index = version_index(id)?;
         let frame = *state
             .index
             .get(index)
@@ -515,6 +585,7 @@ impl UndoStore {
                     source,
                 })?;
             state.index.truncate(count);
+            state.links = None;
             self.durable_version.store(retained, Ordering::Release);
         }
         Ok(())
