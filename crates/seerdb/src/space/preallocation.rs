@@ -11,6 +11,51 @@ use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 
+// Only count the data fork. st_blocks can include unrelated resource-fork
+// storage. Engine files grow by appending or extending from logical EOF;
+// this is not a test for holes in an arbitrary existing byte range.
+#[cfg(target_os = "macos")]
+fn data_allocation(file: &File) -> io::Result<u64> {
+    // getattrlist packs attributes on four-byte boundaries after a u32 size.
+    #[repr(C, packed(4))]
+    struct Allocation {
+        size: u32,
+        bytes: libc::off_t,
+    }
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_DATAALLOCSIZE,
+        forkattr: 0,
+    };
+    let mut result = Allocation { size: 0, bytes: 0 };
+    // SAFETY: both pointers refer to live, initialized, writable objects.
+    // The only requested attribute is one off_t and the buffer size
+    // includes the returned length word.
+    let status = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            (&raw mut result).cast(),
+            size_of::<Allocation>(),
+            0,
+        )
+    };
+    if status == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if result.size as usize != size_of::<Allocation>() || result.bytes < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid data fork allocation",
+        ));
+    }
+    Ok(result.bytes as u64)
+}
+
 /// Reserve a file extent before a durability-critical write.
 pub(crate) fn preallocate_file(file: &File, length: u64) -> io::Result<()> {
     let _ = reserve_file(file, length)?;
@@ -55,42 +100,35 @@ pub(crate) fn reserve_file(file: &File, length: u64) -> io::Result<bool> {
 
     #[cfg(target_os = "macos")]
     {
-        let size = libc::off_t::try_from(length - current).map_err(|_| {
+        // F_PEOFPOSMODE adds bytes at physical EOF. APFS can retain the
+        // unused tail across close and process loss. Charge only growth
+        // beyond both the logical end and existing data-fork allocation.
+        let covered = current.max(data_allocation(file)?);
+        if covered >= length {
+            return Ok(true);
+        }
+        let size = libc::off_t::try_from(length - covered).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "preallocation length overflows",
             )
         })?;
+        // A contiguous attempt can allocate a partial extent even when
+        // the request cannot fit. Never follow it with a second full grant.
         let mut store = libc::fstore_t {
-            fst_flags: libc::F_ALLOCATECONTIG,
+            fst_flags: libc::F_ALLOCATEALL,
             fst_posmode: libc::F_PEOFPOSMODE,
             fst_offset: 0,
             fst_length: size,
             fst_bytesalloc: 0,
         };
-        // SAFETY: the descriptor is borrowed from a live `File` and `store`
-        // is the platform-defined `fstore_t` passed to `F_PREALLOCATE`.
-        let mut result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-        if result == -1 || (result == 0 && store.fst_bytesalloc > 0 && store.fst_bytesalloc < size)
-        {
-            store.fst_flags = libc::F_ALLOCATEALL;
-            store.fst_bytesalloc = 0;
-            // SAFETY: the same live descriptor and initialized `fstore_t` are
-            // reused for the documented non-contiguous fallback.
-            result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-        }
-        if result == -1 {
+        // SAFETY: the descriptor is borrowed from a live File and the
+        // writable argument has the platform's F_PREALLOCATE layout.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        // F_PREALLOCATE can report success after allocating less than the
-        // requested extent. Treat that as capacity failure instead of
-        // claiming a reservation that the later write is not protected by.
-        // Some APFS-backed descriptors report zero here even though the
-        // reservation is visible in `st_blocks`; zero therefore means the
-        // filesystem did not provide accounting, not that no bytes were
-        // reserved. Reject only a positive, short report.
-        if store.fst_bytesalloc > 0 && store.fst_bytesalloc < size {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        if store.fst_bytesalloc < size && data_allocation(file)? < length {
+            return Err(io::ErrorKind::StorageFull.into());
         }
         Ok(true)
     }
@@ -99,5 +137,26 @@ pub(crate) fn reserve_file(file: &File, length: u64) -> io::Result<bool> {
     {
         let _ = (file, length);
         Ok(false)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn reserve_reuses_only_data_fork_blocks_and_preserves_the_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    std::fs::write(&path, b"prefix").unwrap();
+    // This fork contributes to st_blocks but cannot cover a log append.
+    std::fs::write(path.join("..namedfork/rsrc"), vec![1; 256 * 1024]).unwrap();
+    for _ in 0..2 {
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        for target in [128 * 1024, 192 * 1024] {
+            assert!(reserve_file(&file, target).unwrap());
+            let allocated = data_allocation(&file).unwrap();
+            assert!(allocated >= target);
+            assert!(reserve_file(&file, target).unwrap());
+            assert_eq!(data_allocation(&file).unwrap(), allocated);
+            assert_eq!(std::fs::read(&path).unwrap(), b"prefix");
+        }
     }
 }

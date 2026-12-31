@@ -622,6 +622,52 @@ fn interrupted_reclamation_resumes_on_either_side_of_selection() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn repeated_process_loss_does_not_stack_physical_epoch_grants() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    drop(db);
+    let wal = segment_path(&path.join("wal"), 0);
+    let undo = undo_store::epoch_path(path, 0);
+    let future = undo_store::UndoLimits {
+        records: MAX_INSTALLS as usize * MAX_WRITES,
+        payload: Layout::Standard.undo().payload,
+    };
+    for _ in 0..4 {
+        crash(path, "follow-up");
+        crash(path, "recycle-segment");
+        // Allow allocation rounding, but not another whole epoch. A volume
+        // can also release unused blocks on close, so require no lower bound.
+        for (file, grant) in [(&wal, CONFIG.segment_bytes), (&undo, future.frame_bytes())] {
+            let metadata = fs::metadata(file).unwrap();
+            let allocated = metadata.blocks() * 512;
+            assert!(
+                allocated < grant + grant / 2,
+                "{file:?}: logical={}, allocated={allocated}, grant={grant}",
+                metadata.len()
+            );
+        }
+    }
+    let mut db = reopen(path).unwrap();
+    assert_files(path, 0);
+    assert_eq!(db.snapshot().cut().get(), 5);
+    db.rotate(u64::MAX).unwrap();
+    db.commit(&[put(ROWS, b"r", b"new")]).unwrap();
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_files(path, 1);
+    assert_eq!(db.snapshot().cut().get(), 6);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
+    );
+}
+
 #[test]
 fn cleanup_failure_precedes_loser_sealing_and_preserves_retry() {
     let dir = tempfile::tempdir().unwrap();

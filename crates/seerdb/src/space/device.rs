@@ -344,8 +344,8 @@ impl Device {
     /// filesystem preallocation primitive, then make that extent visible as
     /// the file's logical length.
     ///
-    /// Linux uses `fallocate` and macOS uses `F_PREALLOCATE` with a contiguous
-    /// allocation attempt followed by the filesystem-wide allocation mode.
+    /// Linux uses `fallocate`. macOS requests the missing data-fork growth
+    /// with `F_PREALLOCATE` in all-or-nothing mode.
     /// Other platforms retain the portable `set_len` behavior, which grows a
     /// logical file but does not promise physical block reservation.
     pub fn preallocate(&self, length: u64) -> io::Result<()> {

@@ -352,6 +352,12 @@ a write or capturing a checkpoint, the first caller reserves, appends
 and syncs any abort identified at reopen. A reservation refusal leaves
 reads available and the operation retryable. An append or sync error
 fences the handle until reopen.
-Unsupported filesystems cannot accept writes. This does not guarantee
-space after a crash or qualify device failures, rotation concurrent with
-writes or durable page eviction.
+Unsupported filesystems cannot accept writes.
+
+On macOS, keep-size reservations add bytes at physical EOF. An unused
+tail can survive closing the file or losing the process. For engine files
+SeerDB checks the data fork's allocated size on each reservation and
+requests only the missing growth in one all-or-nothing allocation.
+Resource forks do not count. This does not reclaim earlier excess
+allocations or guarantee space after a crash. Device failures, concurrent
+rotation with writes and durable page eviction remain unqualified.
