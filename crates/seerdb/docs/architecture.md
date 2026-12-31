@@ -75,9 +75,10 @@ from changing the value recovered after an abort.
 
 Open checks the digest at both the rollback seed and the selected cut,
 along with covered overflow dependencies, during the undo index scan.
-Later frames may need pages from WAL replay, so only the selected
-prefix is checked against the checkpoint map. Live
-checkpoint and rotation revalidate that prefix from the file in one pass,
+The scan uses a 64 KiB read buffer and reuses one frame buffer. It still
+decodes and hashes every complete frame. WAL replay rereads later undo
+records by ID because their overflow pages may not exist in the selected
+map. Live checkpoint and rotation revalidate the prefix in one pass,
 reading at most 64 KiB per lock acquisition and checking records after
 releasing the lock. Work still grows with the covered history.
 
@@ -281,8 +282,8 @@ At most two statuses remain live. Before the second member can split a
 page, the installer resolves the first member's heads and object creators
 to a terminal abort or a projected CSN above the visible cut. Retirement
 waits for readers holding raw copies, not for snapshots. Replay resolves
-each installation in turn and starts with no live statuses. It still reads
-the bounded WAL segment into memory.
+each installation in turn and starts with no live statuses. It streams
+the WAL rather than loading the entire segment into memory.
 
 `trim_cache()` writes unpinned dirty pages to an unlinked scratch file
 and frees their in-memory payloads. Reads reload the exact checksummed

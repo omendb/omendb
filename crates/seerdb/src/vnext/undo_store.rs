@@ -192,8 +192,8 @@ impl UndoStore {
     /// The mandatory header is validated before scanning or truncating any
     /// frame. A missing file is never created and a foreign incarnation fails
     /// closed. Existing complete frames and their directory entries are
-    /// synchronized before returning; scanning retains only one frame's payload
-    /// at a time plus the version-offset index.
+    /// synchronized before returning. The scan builds the version index with
+    /// 64 KiB of read-ahead and decodes one frame at a time.
     pub fn open(store: &StoreDirectory, sync_class: SyncClass) -> Result<Self, UndoStoreError> {
         Self::open_bounded(store, sync_class, None)
     }
@@ -247,8 +247,14 @@ impl UndoStore {
             .into());
         }
 
-        let (index, end_offset) = scan_and_repair(&mut file, sync_class, limits, visit)?;
-        sync_file_all(&file, sync_class).map_err(open_error)?;
+        let length = file.metadata().map_err(open_error)?.len();
+        let index = scan_frames(&mut file, length, limits, visit)?;
+        let end_offset = boundary(&index).end;
+        if end_offset < length {
+            repair_tail(&file, end_offset, sync_class)?;
+        } else {
+            sync_file_all(&file, sync_class).map_err(open_error)?;
+        }
         file.seek(SeekFrom::Start(end_offset)).map_err(open_error)?;
         let durable = u64::try_from(index.len()).map_err(|_| UndoStoreError::VersionIdExhausted)?;
 
@@ -663,13 +669,14 @@ fn encode_frame(id: VersionId, payload: &[u8]) -> Result<Vec<u8>, UndoStoreError
     Ok(frame)
 }
 
-fn scan_and_repair(
-    file: &mut File,
-    sync_class: SyncClass,
+// Start just after the verified container header. Only an incomplete
+// final frame may leave bytes beyond the last indexed boundary.
+fn scan_frames(
+    file: impl Read,
+    length: u64,
     limits: Option<UndoLimits>,
     visit: &mut Visitor<'_>,
-) -> Result<(Vec<UndoFrame>, u64), UndoStoreError> {
-    let length = file.metadata().map_err(open_error)?.len();
+) -> Result<Vec<UndoFrame>, UndoStoreError> {
     if limits.is_some_and(|limit| length > limit.bytes()) {
         return Err(UndoStoreError::Corruption("undo file exceeds format bound"));
     }
@@ -677,7 +684,8 @@ fn scan_and_repair(
     let mut digest = UndoDigest::default();
     let mut offset = UNDO_HEADER_BYTES as u64;
     let mut header = [0u8; FRAME_HEADER_SIZE];
-    file.seek(SeekFrom::Start(offset)).map_err(open_error)?;
+    let mut input = io::BufReader::with_capacity(64 * 1024, file);
+    let mut frame = Vec::new();
 
     while offset < length {
         if limits.is_some_and(|limit| index.len() >= limit.records) {
@@ -685,9 +693,9 @@ fn scan_and_repair(
         }
         let remaining = length - offset;
         if remaining < FRAME_HEADER_SIZE as u64 {
-            return repair_tail(file, index, offset, sync_class);
+            break;
         }
-        file.read_exact(&mut header).map_err(open_error)?;
+        input.read_exact(&mut header).map_err(open_error)?;
         validate_header(&header)?;
         let raw_id =
             read_u64(&header, 8).ok_or(UndoStoreError::Corruption("missing version ID"))?;
@@ -717,11 +725,12 @@ fn scan_and_repair(
         let frame_length =
             u64::try_from(frame_len).map_err(|_| UndoStoreError::FileOffsetExhausted)?;
         if remaining < frame_length {
-            return repair_tail(file, index, offset, sync_class);
+            break;
         }
-        let mut frame = vec![0u8; frame_len];
+        frame.resize(frame_len, 0);
         frame[..FRAME_HEADER_SIZE].copy_from_slice(&header);
-        file.read_exact(&mut frame[FRAME_HEADER_SIZE..])
+        input
+            .read_exact(&mut frame[FRAME_HEADER_SIZE..])
             .map_err(open_error)?;
         visit_frame(&frame, VersionId::new(raw_id), &mut digest, visit)?;
         offset += frame_length;
@@ -731,7 +740,7 @@ fn scan_and_repair(
         });
     }
 
-    Ok((index, offset))
+    Ok(index)
 }
 
 fn open_error(source: io::Error) -> UndoStoreError {
@@ -741,12 +750,7 @@ fn open_error(source: io::Error) -> UndoStoreError {
     }
 }
 
-fn repair_tail(
-    file: &mut File,
-    index: Vec<UndoFrame>,
-    valid_len: u64,
-    sync_class: SyncClass,
-) -> Result<(Vec<UndoFrame>, u64), UndoStoreError> {
+fn repair_tail(file: &File, valid_len: u64, sync_class: SyncClass) -> Result<(), UndoStoreError> {
     file.set_len(valid_len)
         .map_err(|source| UndoStoreError::Io {
             operation: UndoIoOperation::Repair,
@@ -756,7 +760,7 @@ fn repair_tail(
         operation: UndoIoOperation::Repair,
         source,
     })?;
-    Ok((index, valid_len))
+    Ok(())
 }
 
 fn validate_header(header: &[u8]) -> Result<(), UndoStoreError> {
@@ -864,6 +868,47 @@ mod tests {
 
     fn store_dir(directory: &Path) -> PathBuf {
         directory.join("undo.log")
+    }
+
+    #[test]
+    fn startup_read_calls_scale_with_bytes_not_frame_count() {
+        struct Counted {
+            file: File,
+            reads: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.file.read(out)
+            }
+        }
+
+        // Equal byte totals, with frame boundaries straddling read buffers.
+        let overhead = prefix_frame_bytes(&[record(1, None, b"x")]).unwrap() as usize - 1;
+        for (count, width) in [(4096, 127), (512, 1016)] {
+            let mut file = tempfile::tempfile().unwrap();
+            let payload = record(1, None, &vec![7; width - overhead])
+                .to_bytes()
+                .unwrap();
+            for id in 1..=count {
+                file.write_all(&encode_frame(VersionId::new(id), &payload).unwrap())
+                    .unwrap();
+            }
+            let bytes = file.stream_position().unwrap();
+            assert_eq!(bytes, 4096 * 127);
+            file.rewind().unwrap();
+            let mut input = Counted { file, reads: 0 };
+            let length = bytes + UNDO_HEADER_BYTES as u64;
+            let index = scan_frames(&mut input, length, None, &mut |_, _, _| Ok(())).unwrap();
+            assert_eq!(index.len() as u64, count);
+            assert_eq!(boundary(&index).end, length);
+            let batches = bytes.div_ceil(64 * 1024);
+            assert!(
+                input.reads as u64 <= batches + 1,
+                "{count} frames: {} reads",
+                input.reads
+            );
+        }
     }
 
     #[test]
