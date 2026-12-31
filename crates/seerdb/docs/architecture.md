@@ -111,10 +111,12 @@ An open writer can instead call `rotate(budget)` with exclusive mutable
 access. This pauses writes and refuses an outstanding worker request.
 `reader()` returns an owned, read-only snapshot that can continue scanning
 during rotation and subsequent writes. It pins the old buffer, spill,
-statuses and open file descriptors, not checkpoint slots. Unlinking the
-old files does not free their blocks until the last reader releases them.
-Readers keep the directory locked even after the writer closes. A second
-retirement returns `EpochPressure` while the previous epoch remains pinned.
+statuses and undo file, not checkpoint slots or the writer's WAL.
+After selection the old writer closes its WAL before the successor
+reserves write capacity. The unlinked undo and spill can still occupy
+blocks until the last reader releases them. Readers keep the directory
+locked even after the writer closes. A second retirement returns
+`EpochPressure` while the previous epoch remains pinned.
 A direct `ResidentDatabase::snapshot()` borrows the writer and cannot cross rotation.
 
 Rotation stages the new map and starts an idle worker before renaming the
@@ -328,8 +330,9 @@ Admission checks three budgets before each member edits shared pages:
 worker queue. It reports logical page allocations (including cold pages),
 WAL and undo lengths, preparation and waiter counts, and the oldest
 reader cut and handle count for each retained epoch. The retired epoch
-explains `EpochPressure`; its WAL is not current replay debt. File lengths
-include headers but do not measure reserved capacity or filesystem blocks.
+explains `EpochPressure`; its `wal_bytes` is `None` because readers no
+longer retain the WAL. File lengths include headers but do not measure
+reserved capacity or filesystem blocks.
 The report holds no leases. Samples are independent, and busy components
 return `None` rather than delaying inspection. A writer sample also shows
 remaining installation slots, the cleanup worklist and whether the spare

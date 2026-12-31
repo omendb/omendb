@@ -71,7 +71,7 @@ fn pressure_tracks_shared_reader_cuts_without_keeping_an_epoch_alive() {
     let blocked = db.pressure();
     let retired = blocked.retired.unwrap();
     assert_eq!((retired.epoch, blocked.current.epoch), (0, 1));
-    assert_eq!(retired.wal_bytes, before.current.wal_bytes);
+    assert_eq!(retired.wal_bytes, None);
     assert_eq!(retired.undo_bytes, before.current.undo_bytes);
     assert_eq!(
         retired.readers.unwrap(),

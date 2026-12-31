@@ -332,7 +332,7 @@ pub struct ResidentDatabase {
     worker: group::Worker,
     preparing: Arc<AtomicUsize>,
     checkpoint: Mutex<()>,
-    retired: Weak<Core>,
+    retired: Weak<ReadEpoch>,
     core: Arc<Core>,
 }
 
@@ -350,23 +350,38 @@ struct Core {
     replay_floor: AtomicU64,
     #[cfg(test)]
     before_capture: OnceLock<fn(&BufferPool)>,
-    buffer: BufferPool,
-    objects: Directory,
     window: Mutex<group::Window>,
     waits: wait::Waits,
     // Serialize only the restart seal, not checkpoint capture against live writers.
     seal: Mutex<Option<LogRecord>>,
     writer: Mutex<Writer>,
+    appender: CommitAppender,
+    intents: WriteIntentTable,
+    read: Arc<ReadEpoch>,
+}
+
+// The worker and its views share exactly one version graph. Only the
+// writer owns the WAL, appender and installation grants.
+impl std::ops::Deref for Core {
+    type Target = ReadEpoch;
+
+    fn deref(&self) -> &ReadEpoch {
+        &self.read
+    }
+}
+
+struct ReadEpoch {
+    id: u64,
+    buffer: BufferPool,
+    objects: Directory,
     // Every possible cut, including the empty prefix, has a distinct
     // slot for this open. Readers at the same cut share one lease.
     open_cut: CommitSeq,
     leases: Mutex<[Weak<CommitSeq>; MAX_INSTALLS as usize + 1]>,
     copies: RwLock<()>,
     undo: UndoStore,
-    appender: CommitAppender,
     statuses: TransactionStatusTable,
     frontier: VisibilityFrontier,
-    intents: WriteIntentTable,
     admission: RuntimeAdmission,
 }
 
@@ -489,8 +504,6 @@ impl ResidentDatabase {
             replay_floor: AtomicU64::new(floor as u64),
             #[cfg(test)]
             before_capture: OnceLock::new(),
-            buffer,
-            objects,
             window: Mutex::new(group::Window::Idle),
             waits: wait::Waits::default(),
             seal: Mutex::new(seal),
@@ -505,15 +518,20 @@ impl ResidentDatabase {
                 folded: None,
                 changed: Vec::with_capacity(limits.cleanup_pages.min(FRAMES)),
             }),
-            open_cut: cut,
-            leases: Mutex::new(std::array::from_fn(|_| Weak::new())),
-            copies: RwLock::new(()),
-            undo,
+            read: Arc::new(ReadEpoch {
+                id: wal.segment().resident_epoch(),
+                buffer,
+                objects,
+                open_cut: cut,
+                leases: Mutex::new(std::array::from_fn(|_| Weak::new())),
+                copies: RwLock::new(()),
+                undo,
+                statuses,
+                frontier: VisibilityFrontier::new(cut),
+                admission: RuntimeAdmission::new(),
+            }),
             appender: CommitAppender::new(Arc::new(DurableLog::new(wal)), cut),
-            statuses,
-            frontier: VisibilityFrontier::new(cut),
             intents: WriteIntentTable::new(),
-            admission: RuntimeAdmission::new(),
         });
         let worker = group::Worker::start(core.clone())?;
         Ok(Self {
@@ -691,19 +709,19 @@ impl ResidentDatabase {
     pub fn snapshot(&self) -> ResidentSnapshot<'_> {
         ResidentSnapshot {
             db: SnapshotTarget::Direct(self),
-            view: ResidentReader::new(Cow::Borrowed(&self.core)),
+            view: ResidentReader::new(Cow::Borrowed(&self.core.read)),
         }
     }
 
     /// Pin a read-only cut independently of the writer handle. This keeps
     /// the directory locked even if the writer is dropped.
     pub fn reader(&self) -> ResidentReader<'static> {
-        ResidentReader::new(Cow::Owned(self.core.clone()))
+        ResidentReader::new(Cow::Owned(self.core.read.clone()))
     }
 }
 
 impl<'a> ResidentReader<'a> {
-    fn new(core: Cow<'a, Arc<Core>>) -> Self {
+    fn new(core: Cow<'a, Arc<ReadEpoch>>) -> Self {
         // Sampling before registration could race an installer that
         // already sees a newer cut and bypasses this reader's version.
         let mut leases = core.leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -725,7 +743,7 @@ impl<'a> ResidentReader<'a> {
 
 /// A read-only cut. Owned views pin their epoch across writer rotation.
 pub struct ResidentReader<'a> {
-    core: Cow<'a, Arc<Core>>,
+    core: Cow<'a, Arc<ReadEpoch>>,
     observed: AtomicU32,
     lease: Arc<CommitSeq>,
 }
@@ -761,7 +779,7 @@ impl ResidentSnapshot<'_> {
         let dispatch = |db: &ResidentDatabase| {
             // Rotation resets per-object certification evidence. Equal
             // CSNs across the handoff cannot validate a retired read.
-            if !Arc::ptr_eq(&db.core, &self.view.core) {
+            if !Arc::ptr_eq(&db.core.read, &self.view.core) {
                 return Err(ResidentError::SerializationFailure);
             }
             let mut prepared = db.prepare(writes, &AtomicBool::new(false))?;

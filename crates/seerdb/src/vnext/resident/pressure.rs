@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// Reader handles share a lease at each visible cut. A reader holds its
-/// entire epoch across rotation, not just the versions it has visited.
+/// Reader handles share a lease at each visible cut. A reader retains
+/// the epoch's read state, not just the versions it has visited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResidentReaders {
     pub handles: usize,
@@ -20,6 +20,7 @@ pub struct ResidentEpochUsage {
     pub visible: CommitSeq,
     /// Tree and immutable value pages, including evicted pages.
     pub allocated_pages: Option<usize>,
+    /// Retired views hold no WAL and report `None` here.
     pub wal_bytes: Option<u64>,
     pub undo_bytes: Option<u64>,
     /// Synced history can include staged work not yet named by the WAL.
@@ -68,7 +69,7 @@ impl ResidentDatabase {
         // As in admission, read the floor first. A concurrent checkpoint
         // may release some of the sampled debt, but cannot move it backwards.
         let floor = core.replay_floor.load(Ordering::Acquire);
-        let current = core.usage();
+        let current = core.usage(core.wal.segment().try_resident_end());
         ResidentPressure {
             limits: core.limits,
             page_limit: FRAMES,
@@ -79,7 +80,7 @@ impl ResidentDatabase {
             writer,
             pinned_wal_bytes: current.wal_bytes.and_then(|end| end.checked_sub(floor)),
             current,
-            retired: self.retired.upgrade().map(|old| old.usage()),
+            retired: self.retired.upgrade().map(|old| old.usage(None)),
         }
     }
 }
@@ -96,14 +97,15 @@ impl Core {
             checkpoint_reserved: writer.checkpoint_reserve.is_some(),
         })
     }
+}
 
-    fn usage(&self) -> ResidentEpochUsage {
-        let wal = self.wal.segment();
+impl ReadEpoch {
+    fn usage(&self, wal_bytes: Option<u64>) -> ResidentEpochUsage {
         ResidentEpochUsage {
-            epoch: wal.resident_epoch(),
+            epoch: self.id,
             visible: self.frontier.snapshot(),
             allocated_pages: self.buffer.try_allocated_pages(),
-            wal_bytes: wal.try_resident_end(),
+            wal_bytes,
             undo_bytes: self.undo.try_end(),
             durable_undo_records: self.undo.durable_version().map_or(0, VersionId::get),
             readers: self.reader_usage(),

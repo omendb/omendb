@@ -70,10 +70,15 @@ fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
         old.lookup(ROWS, b"r").unwrap()
     });
     ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let wal = Arc::downgrade(&db.core.wal);
     let Err(ResidentError::CopyPressure { required }) = db.rotate(0) else {
         panic!("expected copy pressure")
     };
+    assert!(wal.upgrade().is_some());
     assert_eq!(db.rotate(required).unwrap().get(), 2);
+    // The paused reader still needs the old spill and undo, but the WAL
+    // must be closed before the first successor write requests its grant.
+    assert!(wal.upgrade().is_none());
     assert!(!undo_store::epoch_path(path, 0).exists());
     assert_eq!(db.rotate(0).unwrap().get(), 2);
     // Reuse VersionId 1 with different bytes while the old request
@@ -94,7 +99,9 @@ fn rotation_does_not_wait_for_an_old_reload_or_rebind_its_undo() {
     assert_eq!(load.join().unwrap(), Some(b"old".to_vec()));
     assert_eq!(db.rotate(u64::MAX).unwrap().get(), 3);
     let last = db.reader();
+    let wal = Arc::downgrade(&db.core.wal);
     drop(db);
+    assert!(wal.upgrade().is_none());
     assert!(matches!(
         ResidentDatabase::open(path),
         Err(ResidentError::Store(StoreError::Busy))

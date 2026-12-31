@@ -46,26 +46,26 @@ impl Drop for Release<'_> {
     }
 }
 
-// A temporary read-only route to the *old* core, never the candidate.
+// A temporary route to the old read epoch, never the candidate.
 // Only the exclusive maintenance caller opens or closes it.
 #[derive(Default)]
 pub(super) struct StagingReaders {
-    source: Mutex<Weak<Core>>,
+    source: Mutex<Weak<ReadEpoch>>,
 }
 
 impl StagingReaders {
-    pub(super) fn open(&self, core: &Arc<Core>) -> impl Drop + '_ {
+    pub(super) fn open(&self, core: &Core) -> impl Drop + '_ {
         struct Close<'a>(&'a StagingReaders);
         impl Drop for Close<'_> {
             fn drop(&mut self) {
                 *self.0.source.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
             }
         }
-        *self.source.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(core);
+        *self.source.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&core.read);
         Close(self)
     }
 
-    fn pin(&self) -> Result<Arc<Core>, ResidentError> {
+    fn pin(&self) -> Result<Arc<ReadEpoch>, ResidentError> {
         self.source
             .lock()
             .map_err(|_| ResidentError::Fenced)?

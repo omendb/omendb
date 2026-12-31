@@ -229,6 +229,7 @@ fn shared_handoff_at(point: &'static str) {
         db.commit(&writes).unwrap();
     }
     let old = db.snapshot().unwrap();
+    let old_wal = Arc::downgrade(&db.current().unwrap().core.wal);
     let (notify, ready) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -266,6 +267,7 @@ fn shared_handoff_at(point: &'static str) {
         assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         resume.send(()).unwrap();
         assert_eq!(writer.join().unwrap().unwrap().csn.get(), MAX_INSTALLS + 1);
+        assert!(old_wal.upgrade().is_none(), "retired reader pinned WAL");
         if let Some((reader, snapshot)) = staged {
             assert_eq!(reader.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
             assert_eq!(snapshot.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));

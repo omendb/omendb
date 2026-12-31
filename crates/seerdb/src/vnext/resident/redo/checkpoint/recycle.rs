@@ -90,7 +90,7 @@ impl ResidentDatabase {
         // A privately prepared blind write can cross the handoff. Its
         // preparation credit belongs to the handle, not the retired epoch.
         successor.preparing = self.preparing.clone();
-        successor.retired = Arc::downgrade(core);
+        successor.retired = Arc::downgrade(&core.read);
         // Close admission before the first ambiguous publication step.
         // Earlier refusals and unwinds also close the route by scope exit.
         drop(readers);
