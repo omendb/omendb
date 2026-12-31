@@ -27,8 +27,10 @@ not a claim of serving readiness.
 checkpoint. The experimental RD11 format logs installed page images and object
 metadata separately from the commit or abort that names their digest. A
 split survives cancellation, but the owner's rows and newly created objects
-stay invisible. A complete final installation without an outcome is sealed
-as aborted on reopen, after validating the tree graph and required undo.
+stay invisible. After validating the tree graph and required undo, reopen treats
+a complete final installation without an outcome as aborted. It can serve
+reads without growing the WAL. Repeated opens recover the same loser from
+the verified end of the log.
 The selected format fixes the page size. Open and offline recycling check
 the manifest and arena header before allowing WAL or undo tail repair.
 Earlier resident formats are rejected, not upgraded.
@@ -38,7 +40,8 @@ writer. It replays the suffix since the previous base into a private map,
 forces the WAL through the cut and replaces `resident.base` by synced rename.
 The file contains a complete placement map, directory, undo watermark
 and separate digests of the covered WAL and undo prefixes. If the cut ends
-inside a transaction, replay resumes at its installation. Only restart can seal a missing terminal outcome.
+inside a transaction, replay resumes at its installation. Only restart
+can classify a missing terminal outcome as an abort.
 The returned decision prefix can lead live visibility and is not an ACK.
 
 Live checkpoints hash covered WAL bytes in chunks. Exclusive startup
@@ -91,13 +94,15 @@ the epoch's WAL and undo and does not extend the installation budget.
 On exclusive reopen or offline recycling, recovery verifies the selected
 history and page graph and syncs the selector directory before reclaiming
 either adjacent epoch's WAL and undo files. It also removes stale
-`resident.build` and `resident.reserve` files. Cleanup precedes loser-seal
-reservation. An error stops recovery; a retry can finish a partially removed
-pair without another rotation. A staged successor cannot perform this cleanup.
+`resident.build` and `resident.reserve` files. An error stops recovery;
+a retry can finish a partially removed pair without another rotation.
+A staged successor cannot perform this cleanup.
 
 `ResidentDatabase::recycle(path)` requires a closed store. Under the same
-exclusive directory lock it validates the selected state, seals a terminal
-loser if needed, and builds a new epoch. No snapshots survive the handoff.
+exclusive directory lock it validates the selected state and builds a new
+epoch. Both offline recycling and direct live rotation can consume a terminal
+loser without appending to the old WAL: the selected successor records the
+last owner and rollback state. No snapshots survive offline recycling.
 Frozen heads no longer need undo. For an aborted head, the new undo file
 keeps just its surviving value, if any. This avoids enlarging the
 leaf entry when the predecessor is larger than the aborted value.
@@ -145,7 +150,7 @@ including writes to reused slots. `recycle_with_budget` charges all images
 plus the new WAL and undo files, including headers. Both return
 `CopyPressure { required }` before copying if the encoded size exceeds
 the per-attempt limit. A refusal leaves the selected map and replay floor
-unchanged. Recovery can still seal an interrupted installation.
+unchanged. Even a zero-budget checkpoint can first seal a recovered abort.
 
 For blind writes, `commit_with_maintenance(writes, budget)` can perform
 one maintenance operation before dispatch.
@@ -246,7 +251,8 @@ writer drains terminal owners even if no new installation fits.
 The group is not an atomic transaction: process loss can leave only the
 first decision complete. Even when the first outcome is missing, the undo
 file can contain one unreferenced batch from the second installation.
-Recovery trims that tail after validating the prefix and sealing any loser.
+Recovery trims that tail after validating the prefix, retaining all undo
+needed by the last complete installation even if its outcome is missing.
 
 Each resident snapshot leases its cut. `range_batches` borrows that
 snapshot and returns up to 64 visible rows per batch, with no page pins
@@ -338,9 +344,11 @@ shared mutation fences the writer.
 
 Undo reserves one maximum frame and index entry per remaining effect
 (up to 4,096). The validated rollback prefix and earlier installations
-already occupy space. Recovery checks both file bounds and reserves
-space for a missing final abort before appending it. Reservation failure
-before installation leaves the store readable and the write retryable.
+already occupy space. Recovery checks both file bounds. Before planning
+a write or capturing a checkpoint, the first caller reserves, appends
+and syncs any abort identified at reopen. A reservation refusal leaves
+reads available and the operation retryable. An append or sync error
+fences the handle until reopen.
 Unsupported filesystems cannot accept writes. This does not guarantee
 space after a crash or qualify device failures, rotation concurrent with
 writes or durable page eviction.

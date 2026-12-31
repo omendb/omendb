@@ -785,6 +785,10 @@ impl ResidentLog for CrashWal {
         &self.inner
     }
     fn reserve(&self, append: u64) -> io::Result<()> {
+        if self.point == "full" {
+            assert_eq!(append, redo::OUTCOME);
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         self.inner.reserve(append)
     }
 }
@@ -793,6 +797,12 @@ impl LogDevice for CrashWal {
         match self.point.as_str() {
             "before" => exit(42),
             "partial" | "seal" => {
+                if self.point == "seal" {
+                    assert!(matches!(
+                        parse_log_prefix(bytes).0.as_slice(),
+                        [LogRecord::ResidentOutcome { commit: None, .. }]
+                    ));
+                }
                 self.inner.append(&bytes[..bytes.len() / 2])?;
                 exit(42);
             }
@@ -814,6 +824,9 @@ impl LogDevice for CrashWal {
     }
 
     fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
+        if self.point == "fail-seal-sync" {
+            return Err(io::Error::other("ambiguous seal sync"));
+        }
         if self.point == "appended" {
             // Process loss preserves the kernel's complete unsynced write.
             // This expectation does not extend to device or host failure.
@@ -910,7 +923,10 @@ fn crash_child() {
         let db =
             ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
                 .unwrap();
-        assert_ne!(point, "seal", "expected an abort seal during recovery");
+        if point == "seal" {
+            let _ = db.commit(&[put(ROWS, b"retry", b"x")]);
+            panic!("expected an abort seal before writing");
+        }
         db
     };
     if point == "overflow-loser" {
@@ -1087,8 +1103,7 @@ fn last_installation_can_abort_and_seal_after_process_loss() {
     let path = dir.path().join("wal/wal-00000000.seg");
     let torn = fs::metadata(&path).unwrap().len();
     let db = reopen(dir.path()).unwrap();
-    let sealed = fs::metadata(&path).unwrap().len();
-    assert_eq!(sealed - torn, redo::OUTCOME / 2);
+    assert_eq!(fs::metadata(&path).unwrap().len(), torn - redo::OUTCOME / 2);
     assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS - 1);
     assert_eq!(
         db.snapshot().lookup(ROWS, b"r").unwrap(),
@@ -1098,12 +1113,68 @@ fn last_installation_can_abort_and_seal_after_process_loss() {
         db.commit(&[put(ROWS, b"r", b"x")]),
         Err(ResidentError::RotationRequired)
     ));
+    let sealed = fs::metadata(&path).unwrap().len();
+    assert_eq!(sealed - torn, redo::OUTCOME / 2);
     drop(db);
     let db = reopen(dir.path()).unwrap();
     assert_eq!(fs::metadata(path).unwrap().len(), sealed);
     assert_eq!(
         db.snapshot().range(INDEX, &[], b"z").unwrap(),
         vec![(b"old".to_vec(), b"r".to_vec())]
+    );
+}
+
+#[test]
+fn recovery_reads_without_growth_and_fences_only_ambiguous_seals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    drop(db);
+    crash(path, "installed");
+    let file = path.join("wal/wal-00000000.seg");
+    let installed = fs::read(&file).unwrap();
+    let open = |point: &str| {
+        let store = reacquire(path);
+        let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
+        let device = CrashWal {
+            inner: Arc::new(wal),
+            point: point.into(),
+        };
+        ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
+            .unwrap()
+    };
+    let writes = [put(ROWS, b"r", b"unexpected")];
+    for _ in 0..2 {
+        let mut db = open("full");
+        for err in [
+            db.commit(&writes).unwrap_err(),
+            db.commit_with_maintenance(&writes, u64::MAX).unwrap_err(),
+            db.checkpoint().unwrap_err(),
+        ] {
+            assert!(matches!(err, ResidentError::Io(e) if e.kind() == io::ErrorKind::StorageFull));
+        }
+        check_recovered_pair(&db, 1, true, false);
+        assert_eq!(fs::read(&file).unwrap(), installed);
+    }
+    let db = open("fail-seal-sync");
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Io(_))));
+    assert!(matches!(db.checkpoint(), Err(ResidentError::Fenced)));
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
+    assert_eq!(
+        fs::metadata(&file).unwrap().len(),
+        installed.len() as u64 + redo::OUTCOME
+    );
+    drop(db);
+    let db = reopen(path).unwrap();
+    check_recovered_pair(&db, 1, true, false);
+    update(&db);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut().get(), 2);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
     );
 }
 

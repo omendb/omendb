@@ -655,7 +655,7 @@ fn staged_history_survives_interrupted_leader_seal_and_is_trimmed() {
         if !committed {
             crash(path, "seal");
             crash(path, "seal");
-            assert_eq!(fs::metadata(&history).unwrap().len(), staged);
+            assert!(fs::metadata(&history).unwrap().len() < staged);
         }
         let db = reopen(path).unwrap();
         assert!(fs::metadata(&history).unwrap().len() < staged);

@@ -11,35 +11,16 @@ pub(in crate::vnext::resident) fn recycle(
     let (
         wal,
         Recovered {
-            mut state,
-            arena,
-            undo,
-            ..
+            state, arena, undo, ..
         },
     ) = open_selected(store)?;
     validate_map(&state)?;
     reclaim(&wal)?;
-    if let Some(abort) = state.seal.take() {
-        wal.reserve(OUTCOME)?;
-        wal.sync_through(wal.append(&abort.to_bytes()?)?)?;
-    }
     let cut = state.cut;
     if build(&wal, &undo, state, arena, budget, None)?.is_some() {
         select(&wal)?;
     }
     Ok(cut)
-}
-
-// An error or unwind during publication must never reopen the old writer.
-// In particular, directory sync failure does not imply the old map won.
-struct Handoff<'a>(Option<&'a RuntimeAdmission>);
-
-impl Drop for Handoff<'_> {
-    fn drop(&mut self) {
-        if let Some(admission) = self.0 {
-            admission.require_recovery();
-        }
-    }
 }
 
 impl ResidentDatabase {
@@ -84,7 +65,10 @@ impl ResidentDatabase {
         })?;
         wal.sync_through(lsn(wal, &prefix)?)?;
         drop(prefix);
-        if state.seal.is_some() || state.cut != cut || state.last_owner != last_owner {
+        if state.seal != *core.seal.lock().map_err(|_| ResidentError::Fenced)?
+            || state.cut != cut
+            || state.last_owner != last_owner
+        {
             return Err(Invalid("live epoch disagrees with recovery"));
         }
         validate_map(&state)?;
@@ -106,7 +90,7 @@ impl ResidentDatabase {
         // Close admission before the first ambiguous publication step.
         // Earlier refusals and unwinds also close the route by scope exit.
         drop(readers);
-        let mut fence = Handoff(Some(&core.admission));
+        let mut fence = RecoveryFence(Some(&core.admission));
         select(wal)?;
         // The arena and spare manifest belong to the store, not the
         // retired view. No worker can dispatch during this transfer.
@@ -189,6 +173,9 @@ fn build(
     }
     #[cfg(test)]
     tests::checkpoint::stage("history");
+    // The successor seed consumes every predecessor owner, including
+    // a terminal loser. Never append its outcome in the new epoch.
+    state.seal = None;
     state.start_owner = state.last_owner;
     state.start_undo = state.undo;
     let (count, digest) = undo.resident_prefix()?;

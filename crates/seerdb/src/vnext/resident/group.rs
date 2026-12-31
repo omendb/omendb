@@ -179,6 +179,7 @@ impl Core {
         group.resolved = false;
         self.drain(&mut writer)?;
         group.resolved = true;
+        self.finish_recovery()?;
         self.plan(&writer, &prepared, 0)?.require_ready()?;
         let remaining = writer.epoch_limit - writer.last_owner;
         writer.reservation.ensure(self, remaining)?;
@@ -295,6 +296,7 @@ impl ResidentDatabase {
         let prepared = self.prepare(writes, &AtomicBool::new(false))?;
         self.require_idle()?;
         let plan = {
+            self.core.finish_recovery()?;
             let writer = self.core.writer.lock().map_err(|_| ResidentError::Fenced)?;
             self.core.plan(&writer, &prepared, 0)?
         };

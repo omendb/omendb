@@ -267,6 +267,38 @@ struct ReadSet {
     objects: u32,
 }
 
+// An ambiguous WAL append or selector publication requires exclusive reopen.
+struct RecoveryFence<'a>(Option<&'a RuntimeAdmission>);
+
+impl Drop for RecoveryFence<'_> {
+    fn drop(&mut self) {
+        if let Some(admission) = self.0 {
+            admission.require_recovery();
+        }
+    }
+}
+
+impl Core {
+    // Resolve before planning: the seal counts against replay debt and
+    // a maintenance checkpoint must be able to advance past the loser.
+    fn finish_recovery(&self) -> Result<(), ResidentError> {
+        let mut seal = self.seal.lock().map_err(|_| ResidentError::Fenced)?;
+        let Some(outcome) = seal.as_ref() else {
+            return Ok(());
+        };
+        self.admission
+            .ensure_read_admission()
+            .map_err(|_| ResidentError::Fenced)?;
+        let bytes = outcome.to_bytes()?;
+        self.wal.reserve(redo::OUTCOME)?;
+        let mut fence = RecoveryFence(Some(&self.admission));
+        self.wal.sync_through(self.wal.append(&bytes)?)?;
+        *seal = None;
+        fence.0 = None;
+        Ok(())
+    }
+}
+
 struct Writer {
     // No snapshot predates this open. The single decision lane updates
     // these marks before certifying the next member, not at publication.
@@ -322,6 +354,8 @@ struct Core {
     objects: Directory,
     window: Mutex<group::Window>,
     waits: wait::Waits,
+    // Serialize only the restart seal, not checkpoint capture against live writers.
+    seal: Mutex<Option<LogRecord>>,
     writer: Mutex<Writer>,
     // Every possible cut, including the empty prefix, has a distinct
     // slot for this open. Readers at the same cut share one lease.
@@ -381,6 +415,7 @@ impl ResidentDatabase {
     /// Limit the encoded bytes of the new manifest and replacement images.
     /// CopyPressure leaves the replay floor unchanged. The required byte
     /// count describes this cut; concurrent writes can change it on retry.
+    /// A pending recovery abort is synced even with a zero copy budget.
     pub fn checkpoint_with_budget(&self, bytes: u64) -> Result<CommitSeq, ResidentError> {
         let _guard = self.checkpoint.try_lock().map_err(|err| match err {
             std::sync::TryLockError::WouldBlock => ResidentError::Busy,
@@ -390,6 +425,7 @@ impl ResidentDatabase {
             .admission
             .ensure_read_admission()
             .map_err(|_| ResidentError::Fenced)?;
+        self.core.finish_recovery()?;
         let (cut, floor) = redo::checkpoint(&self.core, bytes)?;
         // Only a confirmed manifest publication releases replay debt.
         self.core
@@ -398,6 +434,8 @@ impl ResidentDatabase {
         Ok(cut)
     }
 
+    /// Recover readable state without growing the WAL. The first write or
+    /// checkpoint may need space to seal a recovered abort before proceeding.
     pub fn open(path: &Path) -> Result<Self, ResidentError> {
         Self::open_with_limits(path, ResidentLimits::default())
     }
@@ -416,7 +454,6 @@ impl ResidentDatabase {
     }
 
     /// Limit encoded copy bytes including the successor WAL and undo files.
-    /// Recovery may seal a terminal installation even with a zero budget.
     pub fn recycle_with_budget(path: &Path, bytes: u64) -> Result<CommitSeq, ResidentError> {
         let store = StoreDirectory::open(path, None)?;
         redo::recycle(&store, bytes)
@@ -444,10 +481,6 @@ impl ResidentDatabase {
         if reopening {
             redo::reclaim(wal.segment())?;
         }
-        if let Some(outcome) = seal {
-            wal.reserve(redo::OUTCOME)?;
-            wal.sync_through(wal.append(&outcome.to_bytes()?)?)?;
-        }
         undo.trim_resident_tail(retained, replay.undo_digest)?;
         let core = Arc::new(Core {
             layout,
@@ -460,6 +493,7 @@ impl ResidentDatabase {
             objects,
             window: Mutex::new(group::Window::Idle),
             waits: wait::Waits::default(),
+            seal: Mutex::new(seal),
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
                 reservation: Reservation::Wal {

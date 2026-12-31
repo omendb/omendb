@@ -435,7 +435,7 @@ fn full_epochs_reuse_space_without_reusing_positions_or_owners() {
 }
 
 #[test]
-fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
+fn recycling_consumes_losers_and_remaps_only_their_rollback_images() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let db = ResidentDatabase::create(path).unwrap();
@@ -454,8 +454,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     }
     drop(db);
     crash(path, "partial-outcome");
-    // Recovery must seal the incomplete outcome even when there is no
-    // maintenance credit. Neither a new segment nor a candidate map exists.
+    // A refused handoff trims the torn outcome without growing the old WAL.
     let selected = fs::read(path.join("resident.base")).unwrap();
     let images = fs::read(path.join("resident.images")).unwrap();
     let rotate = |bytes| after_release(|| ResidentDatabase::recycle_with_budget(path, bytes));
@@ -465,7 +464,7 @@ fn recycling_seals_losers_and_remaps_only_their_rollback_images() {
     let Err(ResidentError::CopyPressure { required }) = rotate(0) else {
         panic!("expected copy pressure");
     };
-    assert!(len(&segment_path(&wal, 0)) > truncated);
+    assert_eq!(len(&segment_path(&wal, 0)), truncated - redo::OUTCOME / 2);
     assert!(
         matches!(rotate(required - 1), Err(ResidentError::CopyPressure { required: n }) if n == required)
     );
@@ -644,10 +643,7 @@ fn cleanup_failure_precedes_loser_sealing_and_preserves_retry() {
     fs::remove_dir(obstacle).unwrap();
     crash(path, "seal");
     let db = reopen(path).unwrap();
-    assert_eq!(
-        fs::metadata(&wal).unwrap().len(),
-        installation.len() as u64 + redo::OUTCOME
-    );
+    assert_eq!(fs::metadata(&wal).unwrap().len(), installation.len() as u64);
     check_recovered_pair(&db, 1, true, false);
     drop(db);
     crash(path, "follow-up");

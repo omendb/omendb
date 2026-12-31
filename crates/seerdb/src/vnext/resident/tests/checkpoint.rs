@@ -718,6 +718,12 @@ fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
             let db = reopen(path).unwrap();
             if covered {
                 db.checkpoint().unwrap();
+            } else {
+                // Seal without moving the checkpoint floor.
+                assert!(matches!(
+                    db.checkpoint_with_budget(0),
+                    Err(ResidentError::CopyPressure { .. })
+                ));
             }
             db
         });
