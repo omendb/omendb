@@ -180,6 +180,110 @@ fn independent_follower_refusals_preserve_leader_completion() {
 }
 
 #[test]
+fn repeated_certification_losses_charge_chunks_and_block_retry_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let start = end(&db);
+    db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
+    let pair = end(&db) - start;
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Exactly one single-leaf leader pair plus the follower's worst-case
+    // installation and outcome. The folded leader releases its worklist.
+    let chunks = 2 * 17;
+    let pages = 2 * ONE_PATH + chunks;
+    let limits = ResidentLimits {
+        cleanup_pages: pages,
+        pinned_wal_bytes: pair + Layout::Standard.install_bytes(pages) + redo::OUTCOME,
+        ..ResidentLimits::default()
+    };
+    let (db, device, wait, resume) = paused_with_limits(path, "certify", limits);
+    let large = vec![7; overflow::MAX_VALUE];
+    let writes = [put(ROWS, b"x", &large), put(ROWS, b"y", &large)];
+    for round in 0..3 {
+        if round != 0 {
+            db.checkpoint().unwrap();
+        }
+        let start = end(&db);
+        let view = db.snapshot();
+        // Disjoint intents pass the join screen. Only final certification
+        // sees that the leader replaced the row this follower read.
+        assert!(view.lookup(ROWS, b"r").unwrap().is_some());
+        let leader = db
+            .prepare(&[put(ROWS, b"r", &[round as u8])], &AtomicBool::new(false))
+            .unwrap();
+        let result = db.dispatch(leader, None).unwrap();
+        assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4 * round + 1);
+        std::thread::scope(|scope| {
+            let follower = scope.spawn(|| view.commit(&writes));
+            wait_for_join(&db);
+            resume.send(()).unwrap();
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4 * round + 4);
+            resume.send(()).unwrap();
+            assert!(matches!(
+                follower.join().unwrap(),
+                Err(ResidentError::SerializationFailure)
+            ));
+        });
+        assert_eq!(
+            result.recv_timeout(TIMEOUT).unwrap().unwrap().csn.get(),
+            round as u64 + 2
+        );
+        let pressure = db.pressure();
+        let writer = pressure.writer.unwrap();
+        assert_eq!(writer.cleanup_pages, chunks + 1);
+        assert_eq!(
+            writer.remaining_installations,
+            MAX_INSTALLS - 1 - 2 * (round as u64 + 1)
+        );
+        assert_eq!(
+            pressure.current.allocated_pages,
+            Some(1 + (round + 1) * chunks)
+        );
+        // Both pairs carry one leaf and the same directory. The loser
+        // also logged every chunk, despite contributing no visible rows.
+        let chunk_bytes =
+            Layout::Standard.install_bytes(chunks) - Layout::Standard.install_bytes(0);
+        assert_eq!(end(&db) - start, 2 * pair + chunk_bytes);
+        assert_eq!(pressure.pinned_wal_bytes, Some(end(&db) - start));
+        assert_eq!(
+            db.reader().range(ROWS, &[], b"z").unwrap(),
+            vec![(b"r".to_vec(), vec![round as u8])]
+        );
+    }
+    assert_eq!(device.syncs.load(Ordering::Relaxed), 3);
+    let debt = db.pressure().pinned_wal_bytes;
+    drop(device);
+    drop(db);
+
+    let db = after_release(|| ResidentDatabase::open_with_limits(path, limits)).unwrap();
+    assert_eq!(db.pressure().pinned_wal_bytes, debt);
+    let before = end(&db);
+    let x = vec![8; overflow::MAX_VALUE];
+    let y = vec![9; overflow::MAX_VALUE];
+    let retry = [put(ROWS, b"x", &x), put(ROWS, b"y", &y)];
+    assert!(matches!(db.commit(&retry), Err(ResidentError::WalPressure)));
+    assert_eq!(end(&db), before);
+    assert_eq!(db.pressure().current.allocated_pages, Some(1 + 3 * chunks));
+    assert_eq!(
+        db.reader().range(ROWS, &[], b"z").unwrap(),
+        vec![(b"r".to_vec(), vec![2])]
+    );
+    assert_eq!(db.checkpoint().unwrap().get(), 4);
+    assert_eq!(db.commit(&retry).unwrap().csn.get(), 5);
+    drop(db);
+    let db = reopen(path).unwrap();
+    for write in retry {
+        assert_eq!(
+            db.reader().lookup(ROWS, write.key).unwrap().as_deref(),
+            write.value
+        );
+    }
+}
+
+#[test]
 fn folding_reuses_cleanup_space_but_abort_keeps_wal_debt() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
