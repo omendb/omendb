@@ -29,6 +29,7 @@ const HEADER_CHECKSUM_OFFSET: usize = 20;
 const FRAME_HEADER_SIZE: usize = 24;
 const FRAME_CHECKSUM_SIZE: usize = 4;
 const MAX_UNDO_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const BATCH_BYTES: u64 = 64 * 1024;
 
 /// Magic of the mandatory 32-byte undo container header.
 pub(super) const UNDO_HEADER_MAGIC: [u8; 4] = *b"OMUA";
@@ -106,23 +107,26 @@ struct UndoState {
 }
 
 impl UndoState {
-    // Follow only validated, strictly decreasing links. Even at the end
-    // of an invisible chain, read and verify the terminal frame normally.
-    fn candidate(&self, mut id: VersionId, cut: CommitSeq) -> Result<VersionId, UndoStoreError> {
-        let Some(links) = &self.links else {
-            return Ok(id);
-        };
+    // Links come only from validated appends with decreasing IDs.
+    fn older(&self, index: usize, cut: CommitSeq) -> Option<VersionId> {
+        let links = self.links.as_ref()?;
         let base = self.index.len() - links.len();
-        while let Some(index) = version_index(id)?.checked_sub(base) {
-            let Some(&(commit, Some(previous))) = links.get(index) else {
-                break;
-            };
-            if commit <= cut {
-                break;
-            }
-            id = previous;
-        }
-        Ok(id)
+        let &(commit, previous) = links.get(index.checked_sub(base)?)?;
+        previous.filter(|_| commit > cut)
+    }
+
+    fn read_extent(&mut self, start: u64, end: u64) -> Result<Vec<u8>, UndoStoreError> {
+        #[cfg(test)]
+        INDEXED_READS.set(INDEXED_READS.get() + 1);
+        let mut bytes = vec![0; (end - start) as usize];
+        self.file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| self.file.read_exact(&mut bytes))
+            .map_err(|source| UndoStoreError::Io {
+                operation: UndoIoOperation::Read,
+                source,
+            })?;
+        Ok(bytes)
     }
 }
 
@@ -419,7 +423,6 @@ impl UndoStore {
         through: u64,
         visit: &mut Visitor<'_>,
     ) -> Result<(), UndoStoreError> {
-        const BYTES: usize = 64 * 1024;
         if through > self.durable_version.load(Ordering::Acquire) {
             return Err(UndoStoreError::MissingVersion(VersionId::new(through)));
         }
@@ -437,7 +440,7 @@ impl UndoStore {
                 let mut size = 0;
                 for frame in frames {
                     let bytes = frame.end - offset;
-                    if bytes > BYTES as u64 {
+                    if bytes > BATCH_BYTES {
                         break;
                     }
                     lengths.push(bytes as usize - size);
@@ -493,34 +496,60 @@ impl UndoStore {
         cut: Option<CommitSeq>,
     ) -> Result<(MvccRecord, UndoDigest), UndoStoreError> {
         let mut state = self.state.lock().map_err(|_| UndoStoreError::Poisoned)?;
-        let id = match cut {
-            Some(cut) => state.candidate(id, cut)?,
-            None => id,
-        };
-        let index = version_index(id)?;
+        let mut id = id;
+        let mut index = version_index(id)?;
+        if let Some(cut) = cut {
+            while let Some(older) = state.older(index, cut) {
+                id = older;
+                index = version_index(id)?;
+            }
+        }
         let frame = *state
             .index
             .get(index)
             .ok_or(UndoStoreError::MissingVersion(id))?;
         let previous = boundary(&state.index[..index]);
-        let mut bytes = vec![0; (frame.end - previous.end) as usize];
-        state
-            .file
-            .seek(SeekFrom::Start(previous.end))
-            .and_then(|_| state.file.read_exact(&mut bytes))
-            .map_err(|source| UndoStoreError::Io {
-                operation: UndoIoOperation::Read,
-                source,
-            })?;
+        let bytes = state.read_extent(previous.end, frame.end)?;
         drop(state);
-        let mut digest = previous.digest;
-        let record = decode_frame(&bytes, id, &mut digest)?;
-        if digest != frame.digest {
-            return Err(UndoStoreError::Corruption(
-                "undo payload disagrees with index",
-            ));
+        let record = verify_indexed(&bytes, id, previous, frame)?;
+        Ok((record, frame.digest))
+    }
+
+    // Pruning must verify even the versions it will bypass. Read only
+    // adjacent frames on this chain, stopping at the cut or a gap. The
+    // iterator validates them newest first without holding the file lock.
+    pub(super) fn predecessor_run(
+        &self,
+        id: VersionId,
+        cut: CommitSeq,
+    ) -> Result<impl Iterator<Item = Result<MvccRecord, UndoStoreError>>, UndoStoreError> {
+        let last = version_index(id)?;
+        let mut state = self.state.lock().map_err(|_| UndoStoreError::Poisoned)?;
+        let newest = *state
+            .index
+            .get(last)
+            .ok_or(UndoStoreError::MissingVersion(id))?;
+        let mut first = last;
+        // Version IDs are one-based: the preceding frame's ID is first.
+        while first > 0 && state.older(first, cut) == Some(VersionId::new(first as u64)) {
+            if newest.end - boundary(&state.index[..first - 1]).end > BATCH_BYTES {
+                break;
+            }
+            first -= 1;
         }
-        Ok((record, digest))
+        let base = boundary(&state.index[..first]);
+        // No separate metadata allocation for the common one-frame run.
+        let frames = state.index[first..last].to_vec();
+        let bytes = state.read_extent(base.end, newest.end)?;
+        drop(state);
+        Ok((0..=frames.len()).rev().map(move |i| {
+            let previous = if i == 0 { base } else { frames[i - 1] };
+            let frame = frames.get(i).copied().unwrap_or(newest);
+            let start = (previous.end - base.end) as usize;
+            let end = (frame.end - base.end) as usize;
+            let id = VersionId::new((first + i + 1) as u64);
+            verify_indexed(&bytes[start..end], id, previous, frame)
+        }))
     }
 
     /// Make every currently appended undo record durable.
@@ -864,6 +893,23 @@ fn visit_frame(
 #[cfg(test)]
 thread_local! {
     pub(super) static FRAME_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INDEXED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_indexed(
+    bytes: &[u8],
+    id: VersionId,
+    previous: UndoFrame,
+    frame: UndoFrame,
+) -> Result<MvccRecord, UndoStoreError> {
+    let mut digest = previous.digest;
+    let record = decode_frame(bytes, id, &mut digest)?;
+    if digest != frame.digest {
+        return Err(UndoStoreError::Corruption(
+            "undo payload disagrees with index",
+        ));
+    }
+    Ok(record)
 }
 
 fn decode_frame(

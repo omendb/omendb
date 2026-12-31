@@ -837,6 +837,54 @@ fn leased_reads_check_the_original_frame_even_after_epoch_retirement() {
 }
 
 #[test]
+fn pruning_rejects_a_substituted_interior_frame_before_wal_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let undo = undo_store::epoch_path(path, 0);
+    let wal = path.join("wal/wal-00000000.seg");
+    let write = |value: &[u8]| db.commit(&[put(ROWS, b"r", value)]).unwrap();
+    write(b"one");
+    let first = db.reader();
+    write(b"old");
+    let second = db.reader();
+    let start = fs::metadata(&undo).unwrap().len() as usize;
+    write(b"mid");
+    let third = db.reader();
+    let prefix = fs::read(&undo).unwrap();
+    let stale = substitute_last_frame(&prefix, prefix.len() - start);
+    write(b"new");
+    drop((second, third));
+    let before = fs::read(&wal).unwrap();
+    let original = fs::read(&undo).unwrap();
+    let mut altered = original.clone();
+    altered[..stale.len()].copy_from_slice(&stale);
+    fs::write(&undo, altered).unwrap();
+
+    // Only the first cut survives. The writer would bypass frames 3 and
+    // 2, but must still detect a valid-checksum replacement of frame 2.
+    let writes = [put(ROWS, b"r", b"next")];
+    assert!(matches!(
+        db.commit(&writes),
+        Err(ResidentError::Commit(OrderedCommitError::Install(
+            OrderedMvccInstallError::Undo(UndoStoreError::Corruption(
+                "undo payload disagrees with index"
+            ))
+        )))
+    ));
+    assert!(matches!(db.commit(&writes), Err(ResidentError::Fenced)));
+    assert_eq!(fs::read(&wal).unwrap(), before);
+    drop((first, db));
+    fs::write(&undo, original).unwrap();
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(b"new".to_vec())
+    );
+    db.commit(&writes).unwrap();
+}
+
+#[test]
 fn stale_inline_undo_cannot_change_a_losers_surviving_value() {
     for (epoch, sealed, covered) in [(0, false, false), (1, true, false), (1, true, true)] {
         let dir = tempfile::tempdir().unwrap();

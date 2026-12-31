@@ -73,6 +73,55 @@ fn hot_key_shortcuts_track_distinct_live_cuts_and_tombstones() {
 }
 
 #[test]
+fn releasing_high_cuts_batches_writer_history_without_skipping_checks() {
+    for (width, reads) in [(1, 1), (MAX_INLINE, 2)] {
+        check_writer_runs(width, reads);
+    }
+}
+
+fn check_writer_runs(width: usize, expected_reads: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    let write = |n: u8| db.commit(&[put(ROWS, b"r", &vec![n; width])]).unwrap();
+    write(1);
+    let old = db.snapshot();
+    let mut leases = Vec::new();
+    for n in 2..=126 {
+        write(n);
+        leases.push(db.reader());
+    }
+    // Sample just the final installation on the worker thread.
+    let (send, recv) = mpsc::channel();
+    assert!(
+        db.core
+            .frontier
+            .before_publish
+            .set(Box::new(move |cut| {
+                let reads = undo_store::INDEXED_READS.replace(0);
+                let checks = undo_store::FRAME_CHECKS.replace(0);
+                if cut.get() == 128 {
+                    send.send((reads, checks)).unwrap();
+                }
+            }))
+            .is_ok()
+    );
+    // Drop every intermediate cut after building a dense immutable suffix.
+    write(127);
+    drop(leases);
+    write(128);
+    assert_eq!(recv.try_recv().unwrap(), (expected_reads, 126));
+    assert_eq!(history(&db, ROWS, b"r"), [127, 1]);
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(vec![1; width]));
+    drop(old);
+    drop(db);
+    let db = reopen(dir.path()).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"r").unwrap(),
+        Some(vec![128; width])
+    );
+}
+
+#[test]
 fn a_lease_before_first_insert_needs_no_version_of_the_new_key() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();

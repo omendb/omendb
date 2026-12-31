@@ -296,6 +296,13 @@ open or rotation within its own epoch, so the index needs links only for
 new writes (at most 4,096 entries), not for the recovered or repacked
 prefix. Retired readers keep their original index.
 
+When pruning a chain, the installer uses those links to batch adjacent
+frames up to 64 KiB per read. It stops at the requested cut or a gap
+rather than reading intervening keys. Unlike a snapshot lookup, pruning
+still verifies every traversed frame and checks commit order before
+publishing a shortcut. Interleaved chains can still cost one read per
+version.
+
 At most two statuses remain live. Before the second member can split a
 page, the installer resolves the first member's heads and object creators
 to a terminal abort or a projected CSN above the visible cut. Retirement

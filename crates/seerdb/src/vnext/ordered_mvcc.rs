@@ -452,14 +452,28 @@ impl<'a> OrderedMvccInstaller<'a> {
         csn: CommitSeq,
         cuts: &[CommitSeq],
     ) -> Result<VersionId, OrderedMvccInstallError> {
-        let Some(mut next) = current.undo_head() else {
+        let Some(next) = current.undo_head() else {
             return Ok(self.undo.append(current)?);
         };
-        let mut retained = None;
-        if let Some(&cut) = cuts.iter().rev().find(|&&cut| cut < csn) {
-            let mut upper = csn;
-            loop {
-                let record = self.undo.get(next)?;
+        let retained = match cuts.iter().rev().find(|&&cut| cut < csn) {
+            Some(&cut) => self.retained_predecessor(next, csn, cut)?,
+            None => None,
+        };
+        if retained == current.undo_head() {
+            return Ok(self.undo.append(current)?);
+        }
+        Ok(self.undo.append(&current.with_undo_head(retained))?)
+    }
+
+    fn retained_predecessor(
+        &self,
+        mut next: VersionId,
+        mut upper: CommitSeq,
+        cut: CommitSeq,
+    ) -> Result<Option<VersionId>, OrderedMvccInstallError> {
+        loop {
+            for record in self.undo.predecessor_run(next, cut)? {
+                let record = record?;
                 let RecordOwner::Frozen(version) = record.owner() else {
                     return Err(OrderedMvccInstallError::InvalidResidentHistory(next));
                 };
@@ -467,20 +481,15 @@ impl<'a> OrderedMvccInstaller<'a> {
                     return Err(OrderedMvccInstallError::InvalidResidentHistory(next));
                 }
                 if version <= cut {
-                    retained = Some(next);
-                    break;
+                    return Ok(Some(next));
                 }
                 let Some(older) = record.undo_head() else {
-                    break;
+                    return Ok(None);
                 };
                 upper = version;
                 next = older;
             }
         }
-        if retained == current.undo_head() {
-            return Ok(self.undo.append(current)?);
-        }
-        Ok(self.undo.append(&current.with_undo_head(retained))?)
     }
 
     fn require_predecessor_order(
