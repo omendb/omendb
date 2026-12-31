@@ -1337,6 +1337,80 @@ fn replay_rejects_a_checksummed_page_that_revives_a_retired_owner() {
 }
 
 #[test]
+fn invalid_replayed_root_preserves_both_tails_before_open_or_recycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    db.commit(&[put(ROWS, &[0], b"old")]).unwrap();
+    db.checkpoint().unwrap();
+    let keys: Vec<_> = (0..8).map(|n| [n]).collect();
+    let writes: Vec<_> = keys.iter().map(|k| put(ROWS, k, &[7; 900])).collect();
+    db.commit(&writes).unwrap();
+    let root = db.reader().object(ROWS).unwrap().unwrap().tree.root();
+    assert_ne!(root.get(), 0);
+    drop(db);
+
+    let wal = path.join("wal/wal-00000000.seg");
+    let undo = undo_store::epoch_path(path, 0);
+    let complete = fs::read(&wal).unwrap();
+    let history = fs::read(&undo).unwrap();
+    let (header, body) = complete.split_at(crate::vnext::segment_log::WAL_HEADER_BYTES);
+    let (mut records, status) = parse_log_prefix(body);
+    assert_eq!(status, LogParseStatus::Complete);
+    let [
+        ..,
+        LogRecord::ResidentInstall { images, .. },
+        LogRecord::ResidentOutcome { digest, .. },
+    ] = records.as_mut_slice()
+    else {
+        panic!("expected a final installation pair")
+    };
+    // Redirect the root to the old left leaf. Every page and frame is
+    // intact; only a traversal can reject the now disconnected siblings.
+    let offset = Layout::Standard.magic().len() + 16 + 8 + 32 + 8 + 16;
+    assert_eq!(images[offset..offset + 8], root.get().to_le_bytes());
+    images[offset..offset + 8].fill(0);
+    *digest = crc32c::crc32c(images);
+    let mut damaged = header.to_vec();
+    for record in records {
+        damaged.extend(record.to_bytes().unwrap());
+    }
+    damaged.extend_from_slice(b"bad");
+    let torn = [history.as_slice(), b"bad"].concat();
+    for offline in [false, true] {
+        fs::write(&wal, &damaged).unwrap();
+        fs::write(&undo, &torn).unwrap();
+        let result = if offline {
+            after_release(|| ResidentDatabase::recycle(path)).map(|_| ())
+        } else {
+            reopen(path).map(|_| ())
+        };
+        assert!(
+            matches!(
+                result,
+                Err(ResidentError::Tree(BTreeError::Corruption { .. }))
+            ),
+            "{result:?}"
+        );
+        assert!(fs::read(&wal).unwrap() == damaged);
+        assert!(fs::read(&undo).unwrap() == torn);
+    }
+    // Restoring just the correct root and checksums permits both repairs.
+    fs::write(&wal, [complete.as_slice(), b"bad"].concat()).unwrap();
+    let db = reopen(path).unwrap();
+    assert_eq!(fs::metadata(&wal).unwrap().len(), complete.len() as u64);
+    assert_eq!(fs::read(&undo).unwrap(), history);
+    let expected: Vec<_> = keys.iter().map(|k| (k.to_vec(), vec![7; 900])).collect();
+    assert_eq!(db.reader().range(ROWS, &[], &[255]).unwrap(), expected);
+    db.commit(&[put(ROWS, &[9], b"after")]).unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(path).unwrap().reader().lookup(ROWS, &[9]).unwrap(),
+        Some(b"after".to_vec())
+    );
+}
+
+#[test]
 fn recovery_does_not_trim_more_than_one_installers_history() {
     let dir = tempfile::tempdir().unwrap();
     drop(ResidentDatabase::create(dir.path()).unwrap());

@@ -142,6 +142,13 @@ struct Image {
     location: Option<ImageLocation>,
 }
 
+// Only a complete graph traversal can authorize exclusive tail repair.
+// Carry the checked directory through to assembly rather than walking twice.
+pub(super) struct ValidatedReplay {
+    replay: Replay,
+    objects: Directory,
+}
+
 #[derive(Default)]
 pub(super) struct Replay {
     pub(super) layout: Layout,
@@ -525,11 +532,27 @@ impl Replay {
         Ok(objects)
     }
 
-    pub(super) fn install(self, buffer: &BufferPool) -> Result<(Directory, u64), ResidentError> {
+    fn validate(self) -> Result<ValidatedReplay, ResidentError> {
         let objects = self.validate_map()?;
-        for (key, image) in self.pages {
+        Ok(ValidatedReplay {
+            replay: self,
+            objects,
+        })
+    }
+}
+
+impl ValidatedReplay {
+    pub(super) fn replay(&self) -> &Replay {
+        &self.replay
+    }
+
+    pub(super) fn install(
+        self,
+        buffer: &BufferPool,
+    ) -> Result<(Directory, u64, Option<LogRecord>), ResidentError> {
+        for (key, image) in self.replay.pages {
             buffer.create_image(key, std::borrow::Cow::Owned(image.bytes))?;
         }
-        Ok((objects, self.undo))
+        Ok((self.objects, self.replay.undo, self.replay.seal))
     }
 }

@@ -110,8 +110,11 @@ including any unreferenced final batch.
 
 Tree validation reads page images directly from the replay map. It checks
 reachability, ordering, fences, owners and overflow references without
-building a temporary buffer pool. After final validation, startup transfers
-the image allocations into empty live frames. These pages still need to be
+building a temporary buffer pool. Open and offline recycling validate the
+final replayed trees before repairing either WAL or undo tails. Valid frame
+checksums alone cannot prove that a root reaches all its pages. Startup
+reuses the checked directory and transfers the image allocations into empty
+live frames. These pages still need to be
 written to scratch before eviction. Scratch is never a recovery source.
 
 Live checkpoint and rotation revalidate the prefix in one pass, reading

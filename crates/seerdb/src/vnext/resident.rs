@@ -351,8 +351,8 @@ pub struct ResidentDatabase {
 // Only exclusive recovery may reap neighbouring epochs. In particular a
 // freshly assembled rotation candidate still has a live predecessor.
 enum EpochStart {
-    Reopen(redo::Replay, usize),
-    Fresh(redo::Replay, usize),
+    Reopen(redo::ValidatedReplay, usize),
+    Fresh(redo::ValidatedReplay, usize),
 }
 
 struct Core {
@@ -525,10 +525,11 @@ impl ResidentDatabase {
         start: EpochStart,
         limits: ResidentLimits,
     ) -> Result<Self, ResidentError> {
-        let (mut replay, floor, reopening) = match start {
+        let (validated, floor, reopening) = match start {
             EpochStart::Reopen(state, floor) => (state, floor, true),
             EpochStart::Fresh(state, floor) => (state, floor, false),
         };
+        let replay = validated.replay();
         let layout = replay.layout;
         let spill = Arc::new(spill::Scratch::new(wal.segment(), layout));
         let buffer = BufferPool::spillable(FRAMES, layout.page_bytes(), spill)?;
@@ -538,8 +539,7 @@ impl ResidentDatabase {
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
         let last_owner = replay.last_owner;
-        let seal = replay.seal.take();
-        let (objects, retained) = replay.install(&buffer)?;
+        let (objects, retained, seal) = validated.install(&buffer)?;
         if reopening {
             #[cfg(test)]
             tests::checkpoint::stage("materialized");

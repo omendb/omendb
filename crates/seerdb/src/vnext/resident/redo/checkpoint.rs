@@ -51,7 +51,7 @@ fn seed_prefix(
 pub(in crate::vnext::resident) fn initialize(
     layout: Layout,
     wal: &SegmentedFileLogDevice,
-) -> Result<(Replay, usize), ResidentError> {
+) -> Result<(ValidatedReplay, usize), ResidentError> {
     let prefix = seed_prefix(layout, wal)?;
     let mut arena = Arena::create(layout, wal)?;
     let state = Replay {
@@ -61,7 +61,7 @@ pub(in crate::vnext::resident) fn initialize(
     let build = fresh(wal.resident_directory(), BUILD, manifest_bytes(&state))?;
     stage_map(wal, &state, &prefix, prefix.end(), &mut arena, build)?;
     publish(wal.resident_directory())?;
-    Ok((state, prefix.end()))
+    Ok((state.validate()?, prefix.end()))
 }
 
 pub(in crate::vnext::resident) fn checkpoint(
@@ -285,7 +285,7 @@ fn publish(dir: &Path) -> Result<(), ResidentError> {
 }
 
 struct Recovered<U> {
-    state: Replay,
+    state: ValidatedReplay,
     floor: usize,
     arena: Arena,
     undo: U,
@@ -312,8 +312,10 @@ fn recover<U: Borrow<UndoStore>>(
     state.advance(prefix, floor, crossing, &history, true)?;
     let undo = history.undo;
     state.check_tail(undo.borrow())?;
+    // Per-frame checks do not establish reachability from the final roots.
+    // Reject a disconnected graph before either log can be truncated.
     Ok(Recovered {
-        state,
+        state: state.validate()?,
         floor,
         arena,
         undo,
@@ -377,10 +379,11 @@ fn open_selected(
             } = recover(layout, wal, prefix, |_, visit| {
                 UndoStore::scan_epoch(store, config.sync_class, Some(layout.undo()), epoch, visit)
             })?;
-            if state.cut < minimum {
+            let recovered = state.replay.cut;
+            if recovered < minimum {
                 return Err(ResidentError::RecoveryBehind {
                     required: minimum,
-                    recovered: state.cut,
+                    recovered,
                 });
             }
             let undo = undo.finish()?;

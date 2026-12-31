@@ -15,7 +15,7 @@ pub(in crate::vnext::resident) fn recycle(
             state, arena, undo, ..
         },
     ) = open_selected(store, minimum)?;
-    state.validate_map()?;
+    let state = state.replay;
     reclaim(&wal)?;
     let cut = state.cut;
     if build(&wal, &undo, state, arena, budget, None)?.is_some() {
@@ -66,13 +66,13 @@ impl ResidentDatabase {
         })?;
         wal.sync_through(lsn(wal, &prefix)?)?;
         drop(prefix);
+        let state = state.replay;
         if state.seal != *core.seal.lock().map_err(|_| ResidentError::Fenced)?
             || state.cut != cut
             || state.last_owner != last_owner
         {
             return Err(Invalid("live epoch disagrees with recovery"));
         }
-        state.validate_map()?;
         let Some(next) = build(wal, &core.undo, state, arena, budget, demand)? else {
             return Ok(cut);
         };
@@ -133,7 +133,7 @@ impl ResidentDatabase {
 struct Rotation {
     wal: SegmentedFileLogDevice,
     undo: UndoStore,
-    state: Replay,
+    state: ValidatedReplay,
     floor: usize,
 }
 
@@ -212,9 +212,9 @@ fn build(
     let prefix = seed_prefix(state.layout, &wal)?;
     #[cfg(test)]
     tests::checkpoint::stage("segment");
-    state.validate_map()?;
+    let state = state.validate()?;
     let floor = prefix.end();
-    stage_map(&wal, &state, &prefix, floor, &mut arena, file)?;
+    stage_map(&wal, &state.replay, &prefix, floor, &mut arena, file)?;
     Ok(Some(Rotation {
         wal,
         undo,
