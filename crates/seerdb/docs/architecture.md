@@ -158,8 +158,11 @@ It checkpoints for pinned WAL debt alone. If installation slots or page
 grants run out, it rotates instead, which also clears replay debt. It
 checks the batch against the repacked directory and free pages before
 copying the successor. The worker rechecks admission and owns the only
-write attempt. Maintenance can persist even when the write fails; the
-copy budget does not cover the write's own reservations.
+write attempt. The copy budget does not cover write reservations. If
+WAL growth, undo growth or checkpoint rearming is refused after rotation,
+the new epoch remains selected at the old cut. The batch consumes no owner
+or commit sequence. A retry on the same handle reuses successful grants;
+reopen checks capacity again before writing.
 
 On a direct handle this requires mutable access. `into_shared()` transfers
 the same database and worker to a `SharedResidentDatabase`. Shared callers

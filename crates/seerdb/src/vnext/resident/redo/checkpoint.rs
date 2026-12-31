@@ -108,7 +108,9 @@ fn validate_map(state: &Replay) -> Result<(), ResidentError> {
 
 fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
     #[cfg(test)]
-    if tests::checkpoint::DENY_EXTENTS.get() {
+    if tests::checkpoint::DENY_EXTENTS.get()
+        || tests::maintenance::DENY_REARM.load(Ordering::Relaxed)
+    {
         return Err(io::ErrorKind::StorageFull.into());
     }
     if !crate::space::reserve_file(file, bytes)? {

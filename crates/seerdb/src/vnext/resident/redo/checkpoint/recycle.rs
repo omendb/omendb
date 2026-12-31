@@ -77,9 +77,13 @@ impl ResidentDatabase {
         };
         // Finish every fallible startup step before switching authority.
         // Only this stack owns the idle successor's dispatch channel.
+        #[cfg(test)]
+        let wal_device = tests::maintenance::successor_log(next.wal);
+        #[cfg(not(test))]
+        let wal_device = Arc::new(next.wal);
         let mut successor = Self::assemble(
             next.undo,
-            Arc::new(next.wal),
+            wal_device,
             EpochStart::Fresh(next.state, next.floor),
             core.limits,
         )?;

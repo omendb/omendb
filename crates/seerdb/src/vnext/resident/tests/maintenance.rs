@@ -305,52 +305,149 @@ fn checkpoint_only_for_releasable_debt_and_rotation_wins_combined_pressure() {
     );
 }
 
-#[test]
-fn successor_rearm_failure_keeps_the_new_epoch_without_the_write() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let db = ResidentDatabase::create(path).unwrap();
-    for _ in 0..MAX_INSTALLS {
-        db.commit(&[put(ROWS, b"r", b"before")]).unwrap();
+// Armed only inside an isolated crash child; the grant runs on its worker.
+pub(in crate::vnext::resident) static DENY_REARM: AtomicBool = AtomicBool::new(false);
+
+// Wrap only the assembled successor, after its real seed reservation.
+// The shared maintenance caller dispatches directly to the new worker.
+pub(in crate::vnext::resident) fn successor_log(
+    wal: SegmentedFileLogDevice,
+) -> Arc<dyn ResidentLog> {
+    if std::env::var("SEER_RESIDENT_CRASH_POINT").is_ok_and(|p| p.starts_with("successor-")) {
+        Arc::new(RefuseOnce {
+            wal,
+            calls: Default::default(),
+            expected: Layout::Standard.growth(MAX_INSTALLS, FRAMES - 1),
+        })
+    } else {
+        Arc::new(wal)
     }
-    db.checkpoint().unwrap();
-    let db = db.into_shared();
+}
+
+fn pending() -> [ResidentWrite<'static>; 2] {
+    [put(ROWS, b"r", b"after"), put(INDEX, b"after", b"r")]
+}
+
+pub(super) fn refuse_successor(path: &Path, point: &str) -> ! {
+    let db = reopen(path).unwrap().into_shared();
     let old = db.snapshot().unwrap();
     assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"before".to_vec()));
-    // Consume the standing grant and block its replacement. Rotation
-    // publishes, then the successor's first worker admission must refuse.
-    let spare = path.join("resident.reserve");
-    fs::create_dir(&spare).unwrap();
-    let write = [put(ROWS, b"r", b"after")];
+    let before = selected(path);
+    let base = OnceLock::new();
+    for (stage, budget) in [
+        ("successor-wal", u64::MAX),
+        ("successor-undo", 0),
+        ("successor-checkpoint", 0),
+    ] {
+        let Err(ResidentError::Io(error)) = db.commit_with_maintenance(&pending(), budget) else {
+            panic!("expected admission refusal at {stage}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let live = db.current().unwrap();
+        let usage = live.pressure();
+        assert!(!usage.fenced);
+        assert_eq!(usage.preparations, 0);
+        assert_eq!(usage.current.epoch, 1);
+        assert_eq!(usage.current.visible, old.cut());
+        assert_eq!(usage.pinned_wal_bytes, Some(0));
+        assert_eq!(usage.current.durable_undo_records, 0);
+        assert_eq!(
+            fs::metadata(undo_store::epoch_path(path, 1)).unwrap().len(),
+            undo_store::UNDO_HEADER_BYTES as u64
+        );
+        let wal = crate::vnext::segment_log::segment_path(&path.join("wal"), 1);
+        assert_eq!(
+            Some(fs::metadata(wal).unwrap().len()),
+            usage.current.wal_bytes
+        );
+        assert_eq!(usage.writer.unwrap().remaining_installations, MAX_INSTALLS);
+        assert_eq!(
+            live.snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(b"before".to_vec())
+        );
+        assert_eq!(live.snapshot().created_at(INDEX).unwrap(), None);
+        assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"before".to_vec()));
+        let successor = base.get_or_init(|| selected(path));
+        assert_ne!(successor, &before);
+        assert_eq!(&selected(path), successor);
+        let writer = live.core.writer.lock().unwrap();
+        assert_eq!(writer.last_owner, MAX_INSTALLS);
+        assert!(matches!(
+            (stage, &writer.reservation),
+            ("successor-wal", Reservation::Wal { .. })
+                | ("successor-undo", Reservation::Undo)
+                | ("successor-checkpoint", Reservation::Ready)
+        ));
+        if point == stage {
+            exit(42);
+        }
+        // Leave earlier grants in place. Retrying must not charge them twice.
+        let ceiling = &live.core.undo.reservation_ceiling;
+        if stage == "successor-undo" {
+            ceiling.store(u64::MAX, Ordering::Relaxed);
+            DENY_REARM.store(true, Ordering::Relaxed);
+        } else {
+            // Refuse the first undo request and any duplicate after rearm fails.
+            ceiling.store(0, Ordering::Relaxed);
+        }
+    }
     assert!(matches!(
-        db.commit_with_maintenance(&write, u64::MAX),
-        Err(ResidentError::Io(_))
-    ));
-    assert_eq!(db.current().unwrap().pressure().current.epoch, 1);
-    assert_eq!(db.reader().unwrap().cut(), old.cut());
-    assert!(matches!(
-        old.commit(&write),
+        old.commit(&pending()),
         Err(ResidentError::SerializationFailure)
     ));
-    assert_eq!(
-        db.current().unwrap().core.writer.lock().unwrap().last_owner,
-        MAX_INSTALLS
-    );
-    assert_eq!(
-        db.reader().unwrap().lookup(ROWS, b"r").unwrap(),
-        Some(b"before".to_vec())
-    );
-    fs::remove_dir(spare).unwrap();
-    drop(db);
-    let mut db = reopen(path).unwrap();
-    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS);
-    let pos = db.commit_with_maintenance(&write, 0).unwrap();
+    DENY_REARM.store(false, Ordering::Relaxed);
+    let pos = db.commit_with_maintenance(&pending(), 0).unwrap();
     assert_eq!((pos.csn.get(), pos.lsn.segment()), (MAX_INSTALLS + 1, 1));
-    drop(db);
-    assert_eq!(
-        reopen(path).unwrap().snapshot().lookup(ROWS, b"r").unwrap(),
-        Some(b"after".to_vec())
-    );
+    assert_eq!(point, "successor-retry");
+    exit(42);
+}
+
+#[test]
+fn successor_grant_refusals_preserve_the_selected_epoch_and_allow_retry() {
+    for point in [
+        "successor-wal",
+        "successor-undo",
+        "successor-checkpoint",
+        "successor-retry",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        for _ in 0..MAX_INSTALLS {
+            db.commit(&[put(ROWS, b"r", b"before")]).unwrap();
+        }
+        // Reopen in the child leaves no standing checkpoint grant to transfer.
+        drop(db);
+        crash(path, point);
+        if point == "successor-checkpoint" {
+            assert_eq!(
+                fs::metadata(path.join("resident.reserve")).unwrap().len(),
+                0
+            );
+        }
+        if point != "successor-retry" {
+            let mut db = reopen(path).unwrap();
+            assert_eq!(db.pressure().current.epoch, 1);
+            assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS);
+            assert_eq!(
+                db.snapshot().lookup(ROWS, b"r").unwrap(),
+                Some(b"before".to_vec())
+            );
+            assert_eq!(db.snapshot().created_at(INDEX).unwrap(), None);
+            let pos = db.commit_with_maintenance(&pending(), 0).unwrap();
+            assert_eq!((pos.csn.get(), pos.lsn.segment()), (MAX_INSTALLS + 1, 1));
+        }
+        let db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS + 1);
+        assert_eq!(
+            db.snapshot().lookup(ROWS, b"r").unwrap(),
+            Some(b"after".to_vec())
+        );
+        assert_eq!(
+            db.snapshot().lookup(INDEX, b"after").unwrap(),
+            Some(b"r".to_vec())
+        );
+    }
 }
 
 #[test]

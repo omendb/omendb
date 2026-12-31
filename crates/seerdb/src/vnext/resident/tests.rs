@@ -1,7 +1,7 @@
 pub(super) mod checkpoint;
 mod group_flush;
 mod layout;
-mod maintenance;
+pub(super) mod maintenance;
 mod recycle;
 pub(super) mod spill;
 mod values;
@@ -410,35 +410,35 @@ fn one_live_status_covers_the_entire_installation_budget() {
     );
 }
 
+struct RefuseOnce {
+    wal: SegmentedFileLogDevice,
+    calls: AtomicUsize,
+    expected: u64,
+}
+impl ResidentLog for RefuseOnce {
+    fn segment(&self) -> &SegmentedFileLogDevice {
+        &self.wal
+    }
+    fn reserve(&self, append: u64) -> io::Result<()> {
+        assert_eq!(append, self.expected);
+        match self.calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(io::ErrorKind::StorageFull.into()),
+            1 => self.wal.reserve(append),
+            _ => panic!("repeated WAL grant"),
+        }
+    }
+}
+impl LogDevice for RefuseOnce {
+    fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
+        self.wal.append(bytes)
+    }
+    fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
+        self.wal.sync_through(lsn)
+    }
+}
+
 #[test]
 fn storage_refusal_precedes_creation_history_and_owner_assignment() {
-    struct RefuseOnce {
-        wal: SegmentedFileLogDevice,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    impl ResidentLog for RefuseOnce {
-        fn segment(&self) -> &SegmentedFileLogDevice {
-            &self.wal
-        }
-        fn reserve(&self, append: u64) -> io::Result<()> {
-            assert_eq!(
-                append,
-                Layout::Standard.growth(MAX_INSTALLS - 1, FRAMES - 1)
-            );
-            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            self.wal.reserve(append)
-        }
-    }
-    impl LogDevice for RefuseOnce {
-        fn append(&self, bytes: &[u8]) -> io::Result<Lsn> {
-            self.wal.append(bytes)
-        }
-        fn sync_through(&self, lsn: Lsn) -> io::Result<()> {
-            self.wal.sync_through(lsn)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
     db.commit(&[put(ROWS, b"r", b"old")]).unwrap();
@@ -447,6 +447,7 @@ fn storage_refusal_precedes_creation_history_and_owner_assignment() {
     let (wal, undo, replay) = redo::open_epoch(&store).unwrap();
     let device = Arc::new(RefuseOnce {
         wal,
+        expected: Layout::Standard.growth(MAX_INSTALLS - 1, FRAMES - 1),
         calls: Default::default(),
     });
     let db = ResidentDatabase::assemble(undo, device.clone(), replay, ResidentLimits::default())
@@ -847,6 +848,9 @@ fn crash_child() {
     };
     let point = std::env::var("SEER_RESIDENT_CRASH_POINT").unwrap();
     let path = Path::new(&path);
+    if point.starts_with("successor-") {
+        maintenance::refuse_successor(path, &point);
+    }
     if point.starts_with("maintain-") {
         let mut db = reopen(path).unwrap();
         db.commit_with_maintenance(
