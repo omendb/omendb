@@ -653,8 +653,7 @@ fn invalid_batch_never_creates_an_object_or_consumes_a_decision() {
     assert_eq!(db.snapshot().cut().get(), 1);
 }
 
-#[test]
-fn cancelled_split_survives_a_sibling_commit_and_reopen() {
+fn cancel_after_install(path: &Path) -> (ResidentDatabase, Arc<AtomicBool>) {
     struct CancelAfterInstall {
         wal: Arc<SegmentedFileLogDevice>,
         cancel: Arc<AtomicBool>,
@@ -678,12 +677,7 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let db = ResidentDatabase::create(dir.path()).unwrap();
-    db.commit(&[put(ROWS, &[0], b"seed")]).unwrap();
-    drop(db);
-
-    let store = reacquire(dir.path());
+    let store = reacquire(path);
     let (wal, undo, replay) = redo::open_epoch(&store, CommitSeq::new(0)).unwrap();
     let wal = Arc::new(wal);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -693,7 +687,17 @@ fn cancelled_split_survives_a_sibling_commit_and_reopen() {
     };
     let db = ResidentDatabase::assemble(undo, Arc::new(device), replay, ResidentLimits::default())
         .unwrap();
-    drop(store);
+    (db, cancel)
+}
+
+#[test]
+fn cancelled_split_survives_a_sibling_commit_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ResidentDatabase::create(dir.path()).unwrap();
+    db.commit(&[put(ROWS, &[0], b"seed")]).unwrap();
+    drop(db);
+
+    let (db, cancel) = cancel_after_install(dir.path());
     let old = db.snapshot();
     let keys: Vec<_> = (0..24u8).map(|key| [key]).collect();
     let mut writes: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 900])).collect();

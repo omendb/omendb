@@ -194,6 +194,120 @@ fn page_pressure_does_not_take_an_owner_or_destroy_the_prior_value() {
 }
 
 #[test]
+fn repeated_late_aborts_retain_physical_debt_until_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let prior = [7; MAX_INLINE];
+    db.commit(&[put(ROWS, &[0], &prior)]).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let (db, cancel) = cancel_after_install(path);
+    let keys: Vec<_> = (1..8).map(|n| vec![n; 955]).collect();
+    let large = vec![8; MAX];
+    let mut writes = vec![put(ROWS, &[0], &large)];
+    for (i, key) in keys.iter().enumerate() {
+        writes.push(put(ROWS, key, if i < 3 { &large } else { &[] }));
+    }
+    let check_visible = |db: &ResidentDatabase| {
+        let view = db.reader();
+        assert_eq!(view.cut().get(), 1);
+        assert_eq!(
+            view.range(ROWS, &[], &[255]).unwrap(),
+            vec![(vec![0], prior.to_vec())]
+        );
+    };
+    let baseline = db.pressure().current;
+    let mut previous = baseline;
+    // Each attempt needs 88 potential split pages and 68 chunks. Reuse
+    // the same keys: even identical aborted chunks cannot be overwritten.
+    for attempt in 1..=6 {
+        cancel.store(false, Ordering::Release);
+        assert!(matches!(
+            db.commit_cancellable(&writes, &cancel),
+            Err(ResidentError::Cancelled)
+        ));
+        let pressure = db.pressure();
+        let writer = pressure.writer.unwrap();
+        let now = pressure.current;
+        assert_eq!(writer.remaining_installations, MAX_INSTALLS - 1 - attempt);
+        assert!(writer.cleanup_pages > 68);
+        // The first overwrite saves the committed predecessor. Later
+        // installations bypass aborted heads and inherit that same record.
+        assert_eq!(now.durable_undo_records, 1);
+        if attempt == 1 {
+            assert!(now.undo_bytes.unwrap() > baseline.undo_bytes.unwrap());
+        } else {
+            assert_eq!(now.undo_bytes, previous.undo_bytes);
+        }
+        assert!(now.wal_bytes.unwrap() > previous.wal_bytes.unwrap());
+        assert!(now.allocated_pages.unwrap() >= previous.allocated_pages.unwrap() + 68);
+        assert_eq!(
+            pressure.pinned_wal_bytes,
+            Some(now.wal_bytes.unwrap() - baseline.wal_bytes.unwrap())
+        );
+        check_visible(&db);
+        previous = now;
+    }
+    let view = db.snapshot();
+    assert_ne!(
+        view.object(ROWS).unwrap().unwrap().tree.root(),
+        PageId::new(0)
+    );
+    drop(view);
+    let check_full = |db: &ResidentDatabase| {
+        // Admission drains the last owner even though a new installation
+        // cannot fit. Neither refusal nor replay may forgive its debt.
+        assert!(matches!(
+            db.commit(&writes),
+            Err(ResidentError::RotationRequired)
+        ));
+        let pressure = db.pressure();
+        let writer = pressure.writer.unwrap();
+        assert_eq!(writer.cleanup_pages, 0);
+        assert_eq!(writer.remaining_installations, MAX_INSTALLS - 7);
+        assert_eq!(pressure.current.allocated_pages, previous.allocated_pages);
+        assert_eq!(pressure.current.wal_bytes, previous.wal_bytes);
+        assert_eq!(pressure.current.undo_bytes, previous.undo_bytes);
+        assert_eq!(pressure.current.durable_undo_records, 1);
+        assert_eq!(pressure.preparations, 0);
+        assert!(!pressure.fenced);
+        check_visible(db);
+    };
+    check_full(&db);
+    let debt = db.pressure().pinned_wal_bytes;
+    drop(db);
+    let mut db = reopen(path).unwrap();
+    assert_eq!(db.pressure().pinned_wal_bytes, debt);
+    check_full(&db);
+    db.checkpoint().unwrap();
+    assert_eq!(db.pressure().pinned_wal_bytes, Some(0));
+    check_full(&db);
+    db.rotate(u64::MAX).unwrap();
+    let fresh = db.pressure();
+    assert_eq!(fresh.current.allocated_pages, Some(1));
+    // Repacking drops the chunks but still needs the rollback image
+    // behind the aborted head until a committed replacement exists.
+    assert_eq!(fresh.current.durable_undo_records, 1);
+    assert_eq!(fresh.writer.unwrap().remaining_installations, MAX_INSTALLS);
+    check_visible(&db);
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
+    drop(db);
+    let mut db = reopen(path).unwrap();
+    db.rotate(u64::MAX).unwrap();
+    assert_eq!(db.pressure().current.durable_undo_records, 0);
+    drop(db);
+    let db = reopen(path).unwrap();
+    for write in writes {
+        assert_eq!(
+            db.reader().lookup(ROWS, write.key).unwrap().as_deref(),
+            write.value
+        );
+    }
+}
+
+#[test]
 fn terminal_loser_and_interrupted_repack_keep_only_the_large_rollback() {
     for point in ["recycle-image", "recycle-renamed"] {
         let dir = tempfile::tempdir().unwrap();
