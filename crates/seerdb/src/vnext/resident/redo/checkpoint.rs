@@ -90,7 +90,7 @@ pub(in crate::vnext::resident) fn checkpoint(
         ..
     } = selected;
     let resume = state.advance(&mut prefix, floor, crossing, &history, false)?;
-    validate_map(&state)?;
+    state.validate_map()?;
     wal.sync_through(lsn(wal, &prefix)?)?;
     check_budget(&state, 0, budget)?;
     let build = core.checkpoint_file(&arena, resume, manifest_bytes(&state))?;
@@ -99,13 +99,6 @@ pub(in crate::vnext::resident) fn checkpoint(
     stage_map(wal, &state, &prefix, resume, &mut arena, build)?;
     publish(wal.resident_directory())?;
     Ok((state.cut, resume))
-}
-
-fn validate_map(state: &Replay) -> Result<(), ResidentError> {
-    let buffer = BufferPool::resident(FRAMES, state.layout.page_bytes())?;
-    let objects = std::array::from_fn(|_| OnceLock::new());
-    state.install(&buffer, &objects)?;
-    Ok(())
 }
 
 fn reserve_extent(file: &File, bytes: u64) -> io::Result<()> {
@@ -645,7 +638,7 @@ fn load_map(
     if count != 0 {
         return Err(Invalid("incomplete version pages"));
     }
-    validate_map(&state)?;
+    state.validate_map()?;
     Ok(Selected {
         state,
         floor: resume,

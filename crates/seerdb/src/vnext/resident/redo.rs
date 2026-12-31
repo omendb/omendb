@@ -488,19 +488,27 @@ impl Replay {
         FRAMES - self.pages.len()
     }
 
-    pub(super) fn install(
-        &self,
-        buffer: &BufferPool,
-        objects: &Directory,
-    ) -> Result<u64, ResidentError> {
-        for (&key, image) in &self.pages {
-            buffer.create_page(key, &image.bytes)?;
+    // Validate against the replay map itself. Checkpoint selection and
+    // repacking need no temporary frame pool or second copy of the images.
+    fn validate_map(&self) -> Result<Directory, ResidentError> {
+        if self.pages.len() > FRAMES
+            || self
+                .pages
+                .values()
+                .any(|image| image.bytes.len() != self.layout.page_bytes())
+        {
+            return Err(Invalid("invalid resident page map"));
         }
+        let objects: Directory = std::array::from_fn(|_| OnceLock::new());
         for (&id, &(creator, meta)) in &self.objects {
             let tree = BTreeObject::open(descriptor(id), meta.root(), meta.next_page())?;
             let created = (creator != 0).then_some(CommitSeq::new(creator));
             tree.validate_resident(
-                buffer,
+                |page| {
+                    self.pages
+                        .get(&PageKey::new(id, page))
+                        .map(|image| image.bytes.as_slice())
+                },
                 created,
                 self.cut,
                 self.last_owner,
@@ -514,6 +522,14 @@ impl Replay {
                 })
                 .map_err(|_| Invalid("duplicate object"))?;
         }
-        Ok(self.undo)
+        Ok(objects)
+    }
+
+    pub(super) fn install(self, buffer: &BufferPool) -> Result<(Directory, u64), ResidentError> {
+        let objects = self.validate_map()?;
+        for (key, image) in self.pages {
+            buffer.create_image(key, std::borrow::Cow::Owned(image.bytes))?;
+        }
+        Ok((objects, self.undo))
     }
 }

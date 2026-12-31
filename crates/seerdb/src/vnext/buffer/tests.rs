@@ -64,6 +64,23 @@ impl PageIo for MemoryPageIo {
 }
 
 #[test]
+fn replay_transfers_page_storage_and_preserves_dirty_spill_behavior() {
+    let device = Arc::new(MemoryPageIo::default());
+    let pool = BufferPool::spillable(1, TEST_PAGE_SIZE, device.clone()).unwrap();
+    let image = vec![7; TEST_PAGE_SIZE];
+    let original = image.as_ptr();
+    let guard = pool
+        .create_image(key(1), std::borrow::Cow::Owned(image))
+        .unwrap();
+    assert_eq!(guard.read().unwrap().as_ptr(), original);
+    drop(guard);
+    assert_eq!(pool.trim().unwrap(), 1);
+    assert_eq!(device.first_byte(key(1)), 7);
+    let guard = pool.pin(key(1)).unwrap();
+    assert_eq!(&**guard.read().unwrap(), &[7; TEST_PAGE_SIZE]);
+}
+
+#[test]
 fn cache_hit_does_not_repeat_io() {
     let device = Arc::new(MemoryPageIo::default());
     device.insert(key(1), 7);

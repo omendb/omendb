@@ -532,18 +532,20 @@ impl ResidentDatabase {
         let layout = replay.layout;
         let spill = Arc::new(spill::Scratch::new(wal.segment(), layout));
         let buffer = BufferPool::spillable(FRAMES, layout.page_bytes(), spill)?;
-        let objects = std::array::from_fn(|_| OnceLock::new());
+        let free_pages = replay.free_pages();
+        let epoch_limit = replay.start_owner + MAX_INSTALLS;
+        let undo_digest = replay.undo_digest;
         let cut = replay.cut;
         let statuses = TransactionStatusTable::new();
         let last_owner = replay.last_owner;
         let seal = replay.seal.take();
-        let retained = replay.install(&buffer, &objects)?;
+        let (objects, retained) = replay.install(&buffer)?;
         if reopening {
             #[cfg(test)]
             tests::checkpoint::stage("materialized");
             redo::reclaim(wal.segment())?;
         }
-        undo.trim_resident_tail(retained, replay.undo_digest)?;
+        undo.trim_resident_tail(retained, undo_digest)?;
         let core = Arc::new(Core {
             layout,
             limits,
@@ -556,11 +558,9 @@ impl ResidentDatabase {
             seal: Mutex::new(seal),
             writer: Mutex::new(Writer {
                 last_write: [cut; OBJECTS],
-                reservation: Reservation::Wal {
-                    free_pages: replay.free_pages(),
-                },
+                reservation: Reservation::Wal { free_pages },
                 checkpoint_reserve: None,
-                epoch_limit: replay.start_owner + MAX_INSTALLS,
+                epoch_limit,
                 last_owner,
                 folded: None,
                 changed: Vec::with_capacity(limits.cleanup_pages.min(FRAMES)),

@@ -2,7 +2,7 @@
 
 use super::page_v4::{LeafValueOwned, PageRef, fits_resident_split};
 use super::{BTreeError, BTreeObject};
-use crate::vnext::{BufferPool, CommitSeq, MvccRecord, PageId, PageKey, RecordOwner, TxnId};
+use crate::vnext::{CommitSeq, MvccRecord, PageId, RecordOwner, TxnId};
 use std::collections::HashSet;
 
 impl BTreeObject {
@@ -80,9 +80,9 @@ impl BTreeObject {
         .map_err(|e| bad(e.0).into())
     }
 
-    pub(crate) fn validate_resident(
+    pub(crate) fn validate_resident<'a>(
         &self,
-        buffer: &BufferPool,
+        image: impl Fn(PageId) -> Option<&'a [u8]>,
         created: Option<CommitSeq>,
         cut: CommitSeq,
         last_owner: u64,
@@ -90,13 +90,16 @@ impl BTreeObject {
         mut valid_value: impl FnMut(&MvccRecord) -> bool,
     ) -> Result<(), BTreeError> {
         let bound = self.metadata().next_page();
+        // An open tree has at least its root. Minimum fanout two
+        // requires at least 2^(depth-1) leaves within this allocation.
+        let levels = bound.get().ilog2() + 1;
         let mut seen = HashSet::new();
         // In-order children carry their inclusive low keys down each level.
         let mut level: Vec<(PageId, Option<Vec<u8>>)> = vec![(self.root(), None)];
         let mut depth = 0;
         while !level.is_empty() {
             depth += 1;
-            if depth > buffer.resident_level_limit() || level.len() > bound.get() as usize {
+            if depth > levels || level.len() > bound.get() as usize {
                 return Err(BTreeError::Corruption {
                     page: self.root(),
                     reason: "resident tree exceeds allocation bound",
@@ -109,9 +112,8 @@ impl BTreeObject {
                 if *id >= bound || !seen.insert(*id) {
                     return Err(bad("invalid or repeated child"));
                 }
-                let guard = buffer.pin(PageKey::new(self.descriptor().id(), *id))?;
-                let bytes = guard.read()?;
-                let page = PageRef::parse(&bytes).map_err(|e| bad(e.0))?;
+                let bytes = image(*id).ok_or_else(|| bad("missing resident page"))?;
+                let page = PageRef::parse(bytes).map_err(|e| bad(e.0))?;
                 page.validate_full().map_err(|e| bad(e.0))?;
                 let next = level.get(i + 1);
                 let high = next.and_then(|(_, key)| key.as_deref());
@@ -140,8 +142,7 @@ impl BTreeObject {
                 if let Some(first) = page.leftmost_child() {
                     children.push((first, low.clone()));
                     for entry in page.internal_entries_owned().map_err(|e| bad(e.0))? {
-                        if !super::page_v4::fits_resident_separator(buffer.page_size(), &entry.key)
-                        {
+                        if !super::page_v4::fits_resident_separator(bytes.len(), &entry.key) {
                             return Err(bad("separator exceeds resident split bound"));
                         }
                         check(&entry.key)?;
@@ -150,7 +151,7 @@ impl BTreeObject {
                 } else {
                     for entry in page.leaf_entries_owned().map_err(|e| bad(e.0))? {
                         check(&entry.key)?;
-                        if !fits_resident_split(buffer.page_size(), &entry) {
+                        if !fits_resident_split(bytes.len(), &entry) {
                             return Err(bad("record exceeds resident split bound"));
                         }
                         let LeafValueOwned::Inline(value) = entry.value else {

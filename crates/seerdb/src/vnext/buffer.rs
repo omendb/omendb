@@ -527,6 +527,16 @@ impl BufferPool {
         key: PageKey,
         image: &[u8],
     ) -> Result<PageGuard<'_>, BufferError> {
+        self.create_image(key, std::borrow::Cow::Borrowed(image))
+    }
+
+    // Replay can transfer a validated image into an empty spillable slot.
+    // Live writers borrow bytes and reuse any preallocated slot storage.
+    pub(super) fn create_image(
+        &self,
+        key: PageKey,
+        image: std::borrow::Cow<'_, [u8]>,
+    ) -> Result<PageGuard<'_>, BufferError> {
         if image.len() != self.page_size {
             return Err(BufferError::PageSizeMismatch {
                 expected: self.page_size,
@@ -708,7 +718,7 @@ impl BufferPool {
         &self,
         slot: &FrameSlot,
         key: PageKey,
-        image: &[u8],
+        image: std::borrow::Cow<'_, [u8]>,
     ) -> Result<(), BufferError> {
         {
             let mut bytes = slot.bytes.write().map_err(|_| BufferError::Poisoned {
@@ -716,9 +726,9 @@ impl BufferPool {
                 component: "bytes",
             })?;
             if bytes.is_empty() {
-                *bytes = image.into();
+                *bytes = image.into_owned().into_boxed_slice();
             } else {
-                bytes.copy_from_slice(image);
+                bytes.copy_from_slice(&image);
             }
         }
         self.set_page_identity(slot, key)

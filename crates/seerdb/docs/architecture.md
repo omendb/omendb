@@ -105,6 +105,12 @@ a second undo read without retaining inline values. The temporary list
 is limited to 32 entries per remaining installation (4,096 at most),
 including any unreferenced final batch.
 
+Tree validation reads page images directly from the replay map. It checks
+reachability, ordering, fences, owners and overflow references without
+building a temporary buffer pool. After final validation, startup transfers
+the image allocations into empty live frames. These pages still need to be
+written to scratch before eviction. Scratch is never a recovery source.
+
 Live checkpoint and rotation revalidate the prefix in one pass, reading
 at most 64 KiB per lock acquisition and checking records after releasing
 the lock. They read later frames by ID against the live index. Work still

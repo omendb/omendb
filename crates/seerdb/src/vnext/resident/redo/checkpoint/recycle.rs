@@ -15,7 +15,7 @@ pub(in crate::vnext::resident) fn recycle(
             state, arena, undo, ..
         },
     ) = open_selected(store, minimum)?;
-    validate_map(&state)?;
+    state.validate_map()?;
     reclaim(&wal)?;
     let cut = state.cut;
     if build(&wal, &undo, state, arena, budget, None)?.is_some() {
@@ -72,7 +72,7 @@ impl ResidentDatabase {
         {
             return Err(Invalid("live epoch disagrees with recovery"));
         }
-        validate_map(&state)?;
+        state.validate_map()?;
         let Some(next) = build(wal, &core.undo, state, arena, budget, demand)? else {
             return Ok(cut);
         };
@@ -212,7 +212,7 @@ fn build(
     let prefix = seed_prefix(state.layout, &wal)?;
     #[cfg(test)]
     tests::checkpoint::stage("segment");
-    validate_map(&state)?;
+    state.validate_map()?;
     let floor = prefix.end();
     stage_map(&wal, &state, &prefix, floor, &mut arena, file)?;
     Ok(Some(Rotation {
