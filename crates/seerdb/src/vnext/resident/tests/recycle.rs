@@ -657,6 +657,107 @@ fn interrupted_recycling_selects_only_the_published_epoch() {
 }
 
 #[test]
+fn near_full_sparse_map_survives_repeated_replay_and_repack_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    let base = path.join("resident.base");
+    let arena = path.join("resident.images");
+    let build = path.join("resident.build");
+    let len = |file: &Path| fs::metadata(file).unwrap().len();
+    // RD11: one object, one dense leaf and 17 sparse chunks per value.
+    let map_bytes = |versions: u64| 160 + 32 + 16 + versions * 17 * 32;
+    for key in 0..28u8 {
+        db.commit(&[put(ROWS, &[key], &vec![key; overflow::MAX_VALUE])])
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    assert_eq!(len(&base), map_bytes(28));
+    let arena_bytes = len(&arena);
+    db.commit(&[put(ROWS, &[0], &vec![99; overflow::MAX_VALUE])])
+        .unwrap();
+    assert_eq!(db.pressure().current.allocated_pages, Some(494));
+    drop(db);
+
+    // Reconstruct the last overwrite from WAL, then from a full map.
+    // Interrupted publication may leave the new map only in scratch.
+    crash(path, "checkpoint-synced");
+    assert_eq!(len(&base), map_bytes(28));
+    assert_eq!(len(&build), map_bytes(29));
+    crash(path, "replay-materialized");
+    crash(path, "checkpoint-renamed");
+    assert_eq!(len(&base), map_bytes(29));
+    let selected = fs::read(&base).unwrap();
+    crash(path, "recycle-synced");
+    assert_eq!(len(&build), map_bytes(28));
+    let staged = fs::read(&build).unwrap();
+    let lengths = || {
+        [0, 1].map(|epoch| {
+            [
+                len(&segment_path(&path.join("wal"), u64::from(epoch))),
+                len(&undo_store::epoch_path(path, epoch)),
+            ]
+        })
+    };
+    let both = lengths();
+    // Exit after restoring the buffer but before reclaiming either pair.
+    // Rebuilding must reuse the same slots and not extend either log.
+    let interrupt = |expected: &[u8]| {
+        for _ in 0..2 {
+            crash(path, "replay-materialized");
+            assert_eq!(fs::read(&base).unwrap(), expected);
+            assert_eq!(len(&arena), arena_bytes);
+            assert_eq!(lengths(), both);
+        }
+    };
+    interrupt(&selected);
+    crash(path, "recycle-synced");
+    assert_eq!(fs::read(&build).unwrap(), staged);
+    interrupt(&selected);
+    crash(path, "recycle-renamed");
+    interrupt(&staged);
+
+    checkpoint::DENY_EXTENTS.set(true);
+    let db = reopen(path).unwrap();
+    checkpoint::DENY_EXTENTS.set(false);
+    assert_files(path, 1);
+    assert!(!build.exists());
+    assert_eq!(db.pressure().current.allocated_pages, Some(477));
+    let expected: Vec<_> = (0..28u8)
+        .map(|key| {
+            (
+                vec![key],
+                vec![if key == 0 { 99 } else { key }; overflow::MAX_VALUE],
+            )
+        })
+        .collect();
+    assert_eq!(db.snapshot().range(ROWS, &[], &[255]).unwrap(), expected);
+    drop(db);
+    let mut db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut().get(), 29);
+    for key in 1..28u8 {
+        db.commit(&[ResidentWrite {
+            object: ROWS,
+            key: &[key],
+            value: None,
+        }])
+        .unwrap();
+    }
+    db.rotate(u64::MAX).unwrap();
+    assert_eq!(len(&base), map_bytes(1));
+    assert_eq!(len(&arena), arena_bytes);
+    assert_files(path, 2);
+    db.commit(&[put(ROWS, &[1], &vec![1; overflow::MAX_VALUE])])
+        .unwrap();
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().range(ROWS, &[], &[255]).unwrap(),
+        expected[..2]
+    );
+}
+
+#[test]
 fn interrupted_reclamation_resumes_on_either_side_of_selection() {
     for (point, selected) in [("recycle-synced", 0u32), ("recycle-renamed", 1)] {
         let dir = tempfile::tempdir().unwrap();

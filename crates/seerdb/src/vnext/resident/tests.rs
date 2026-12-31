@@ -872,6 +872,10 @@ fn crash_child() {
         assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
         exit(42);
     }
+    if point.starts_with("replay-") {
+        reopen(path).unwrap();
+        panic!("recovery did not exit at {point}");
+    }
     if point.starts_with("recycle-") {
         after_release(|| ResidentDatabase::recycle(path)).unwrap();
         panic!("recycle did not exit at {point}");

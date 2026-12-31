@@ -58,6 +58,12 @@ or the number of bytes read.
 
 Restart requires the selected base, including for a new empty store. It
 never promotes a scratch build or silently falls back to an older base.
+The selected WAL segment is mandatory. Its checkpoint anchor detects a
+missing covered prefix, but an intact earlier store or a cleanly removed
+suffix beyond the anchor can look like a valid earlier end. The resident
+path has no independent witness of acknowledged progress. Process-loss
+tests do not establish protection against media rollback.
+
 Checkpointing reuses unchanged page images and writes changed pages out of
 place in `resident.images`. The arena has 1,024 slots: enough for a complete
 replacement without overwriting any of the 512 selected pages. Only the

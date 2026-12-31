@@ -493,6 +493,8 @@ impl ResidentDatabase {
         let seal = replay.seal.take();
         let retained = replay.install(&buffer, &objects)?;
         if reopening {
+            #[cfg(test)]
+            tests::checkpoint::stage("materialized");
             redo::reclaim(wal.segment())?;
         }
         undo.trim_resident_tail(retained, replay.undo_digest)?;
