@@ -330,6 +330,13 @@ impl SegmentedFileLogDevice {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn try_with_retired_file(&self, visit: impl FnOnce(&File)) {
+        if let Ok(state) = self.state.try_lock() {
+            visit(&state.file);
+        }
+    }
+
     pub(super) fn resident_directory(&self) -> &Path {
         self._lease.directory()
     }

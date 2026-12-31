@@ -264,6 +264,13 @@ impl UndoStore {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn try_with_retired_file(&self, visit: impl FnOnce(&File)) {
+        if let Ok(state) = self.state.try_lock() {
+            visit(&state.file);
+        }
+    }
+
     /// Charge only future frames beyond the validated, trimmed prefix.
     pub(super) fn reserve_resident(&self, additional: usize, append: u64) -> io::Result<()> {
         let mut state = self

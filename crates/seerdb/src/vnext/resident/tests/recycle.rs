@@ -521,6 +521,8 @@ fn process_loss_during_rotation_never_needs_a_live_readers_files() {
         "rotate-synced",
         "rotate-renamed",
         "rotate-retired",
+        #[cfg(target_os = "macos")]
+        "rotate-undo-released",
         "rotate-ack",
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -620,6 +622,69 @@ fn interrupted_reclamation_resumes_on_either_side_of_selection() {
         check_recovered_pair(&reopen(path).unwrap(), 2, false, true);
         assert_files(path, selected);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retired_undo_releases_spare_blocks_but_keeps_the_indexed_prefix() {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // F_PREALLOCATE can be available where F_TRANSFEREXTENTS is not.
+    let supported = {
+        let source = tempfile::tempfile_in(path).unwrap();
+        let sink = tempfile::tempfile_in(path).unwrap();
+        crate::space::reserve_file(&source, 64 * 1024).unwrap();
+        match crate::space::transfer_spare(&source, &sink) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => false,
+            Err(e) => panic!("extent transfer probe: {e}"),
+        }
+    };
+    let mut db = ResidentDatabase::create(path).unwrap();
+    let keys: Vec<_> = (0..24u8).map(|i| [i]).collect();
+    let original: Vec<_> = keys.iter().map(|key| put(ROWS, key, &[7; 400])).collect();
+    db.commit(&original).unwrap();
+    let old = db.reader();
+    let edits: Vec<_> = keys.iter().map(|key| put(ROWS, key, b"later")).collect();
+    db.commit(&edits).unwrap();
+    let undo = undo_store::epoch_path(path, 0);
+    let prefix = fs::read(&undo).unwrap();
+    assert!(prefix.len() > 4096 && !prefix.len().is_multiple_of(4096));
+    let mut pinned = fs::File::open(&undo).unwrap();
+    let allocated = || pinned.metadata().unwrap().blocks() * 512;
+    let before = allocated();
+    assert!(matches!(
+        db.rotate(0),
+        Err(ResidentError::CopyPressure { .. })
+    ));
+    assert_eq!(allocated(), before);
+    db.rotate(u64::MAX).unwrap();
+    assert!(!undo.exists());
+    if supported {
+        let after = allocated();
+        assert!(
+            after < before / 2,
+            "retired undo: {before} -> {after} bytes"
+        );
+    }
+    let mut retained = Vec::new();
+    pinned.read_to_end(&mut retained).unwrap();
+    assert_eq!(retained, prefix);
+    drop(pinned);
+    db.commit(&[put(ROWS, &[0], b"new")]).unwrap();
+    for key in &keys {
+        assert_eq!(old.lookup(ROWS, key).unwrap(), Some(vec![7; 400]));
+    }
+    drop(old);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().lookup(ROWS, &[0]).unwrap(),
+        Some(b"new".to_vec())
+    );
 }
 
 #[cfg(target_os = "macos")]

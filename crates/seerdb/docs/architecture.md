@@ -113,9 +113,13 @@ access. This pauses writes and refuses an outstanding worker request.
 during rotation and subsequent writes. It pins the old buffer, spill,
 statuses and undo file, not checkpoint slots or the writer's WAL.
 After selection the old writer closes its WAL before the successor
-reserves write capacity. The unlinked undo and spill can still occupy
-blocks until the last reader releases them. Readers keep the directory
-locked even after the writer closes. A second retirement returns
+reserves write capacity. On APFS, when a reader pins the retired epoch,
+the writer tries to move preallocated undo space beyond EOF to the
+closing WAL. Both files are already unlinked. A busy undo file or failed
+transfer leaves cleanup to the last close without delaying selection or
+invalidating the handoff. The undo prefix and spill stay available until
+the last reader releases them. Readers keep the directory locked even
+after the writer closes. A second retirement returns
 `EpochPressure` while the previous epoch remains pinned.
 A direct `ResidentDatabase::snapshot()` borrows the writer and cannot cross rotation.
 

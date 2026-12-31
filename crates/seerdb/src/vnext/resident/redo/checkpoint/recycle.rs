@@ -96,6 +96,19 @@ impl ResidentDatabase {
         drop(readers);
         let mut fence = RecoveryFence(Some(&core.admission));
         select(wal)?;
+        // Only a pinned reader can outlive this handoff. Both old files are
+        // unlinked; move unused undo extents to the closing WAL, never to
+        // the successor. Busy or unsupported leaves them for last close.
+        #[cfg(target_os = "macos")]
+        if Arc::strong_count(&core.read) > 1 {
+            core.undo.try_with_retired_file(|undo| {
+                wal.try_with_retired_file(|sink| {
+                    let _ = crate::space::transfer_spare(undo, sink);
+                });
+            });
+            #[cfg(test)]
+            tests::checkpoint::stage("undo-released");
+        }
         // The arena and spare manifest belong to the store, not the
         // retired view. No worker can dispatch during this transfer.
         successor

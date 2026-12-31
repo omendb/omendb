@@ -309,6 +309,44 @@ fn shared_handoff_at(point: &'static str) {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_in_use_does_not_delay_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut db = ResidentDatabase::create(path).unwrap();
+    seed(&db);
+    let old = db.reader();
+    update(&db);
+    let (notify, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let handle = &mut db;
+        scope.spawn(move || {
+            PAUSE.set(Some(Pause {
+                at: "retired",
+                notify,
+                resume: paused,
+            }));
+            handle.rotate(u64::MAX).unwrap();
+            done.send(()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Hold the same lock an indexed read would take until the handoff
+        // completes. Reclaiming spare blocks must not wait for this reader.
+        old.core.undo.try_with_retired_file(|_| {
+            resume.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+    });
+    assert_eq!(db.commit(&[put(ROWS, b"r", b"next")]).unwrap().csn.get(), 3);
+    assert_eq!(old.lookup(ROWS, b"r").unwrap(), Some(b"old".to_vec()));
+    drop(old);
+    drop(db);
+    assert_eq!(reopen(path).unwrap().snapshot().cut().get(), 3);
+}
+
 #[test]
 fn staging_reader_remains_current_when_successor_creation_fails() {
     let dir = tempfile::tempdir().unwrap();

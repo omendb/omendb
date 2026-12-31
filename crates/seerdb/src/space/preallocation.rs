@@ -56,6 +56,25 @@ fn data_allocation(file: &File) -> io::Result<u64> {
     Ok(result.bytes as u64)
 }
 
+/// Move only preallocated space past logical EOF to a file about to close.
+/// APFS leaves the source's readable bytes and both file lengths unchanged.
+#[cfg(target_os = "macos")]
+pub(crate) fn transfer_spare(source: &File, sink: &File) -> io::Result<()> {
+    // SAFETY: both descriptors are live throughout the call. F_TRANSFEREXTENTS
+    // takes the destination descriptor as an integer, not a pointer.
+    let result = unsafe {
+        libc::fcntl(
+            source.as_raw_fd(),
+            libc::F_TRANSFEREXTENTS,
+            sink.as_raw_fd(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Reserve a file extent before a durability-critical write.
 pub(crate) fn preallocate_file(file: &File, length: u64) -> io::Result<()> {
     let _ = reserve_file(file, length)?;
