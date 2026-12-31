@@ -64,6 +64,100 @@ fn inline_boundary_maximum_key_and_cold_undo_are_independent() {
 }
 
 #[test]
+fn mixed_split_and_overflow_batch_at_the_page_grant_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let limits = ResidentLimits {
+        cleanup_pages: FRAMES,
+        pinned_wal_bytes: Layout::Standard.install_bytes(FRAMES) + redo::OUTCOME,
+        ..ResidentLimits::default()
+    };
+    let db = ResidentDatabase::create_with_limits(path, limits).unwrap();
+    let prior = [3; MAX_INLINE];
+    db.commit(&[put(ROWS, &[0], &prior)]).unwrap();
+    db.checkpoint().unwrap();
+    let old = db.reader();
+
+    // One existing root, 32 paths at 11 possible allocations each and
+    // 9 * 17 + 6 immutable chunks reserve all 512 logical pages. The
+    // maximum-width separators force splits above the leaf level.
+    let keys: Vec<_> = (0..MAX_WRITES as u8)
+        .map(|i| if i == 0 { vec![0] } else { vec![i; 955] })
+        .collect();
+    let values: Vec<_> = (0..MAX_WRITES)
+        .map(|i| {
+            let len = match i {
+                0..=8 => MAX,
+                9 => 6 * PAGE_BYTES - 4,
+                _ => 0,
+            };
+            vec![i as u8; len]
+        })
+        .collect();
+    let mut writes: Vec<_> = keys
+        .iter()
+        .zip(&values)
+        .map(|(k, v)| put(ROWS, k, v))
+        .collect();
+    let extra = vec![9; values[9].len() + 1];
+    writes[9] = put(ROWS, &keys[9], &extra);
+    let end = db.core.wal.segment().resident_end().unwrap();
+    assert!(matches!(
+        db.commit(&writes),
+        Err(ResidentError::BatchTooLarge)
+    ));
+    assert_eq!(db.core.writer.lock().unwrap().last_owner, 1);
+    assert_eq!(db.core.wal.segment().resident_end().unwrap(), end);
+    assert_eq!(db.core.undo.durable_version(), None);
+    assert_eq!(db.core.buffer.resident_free_pages().unwrap(), FRAMES - 1);
+
+    writes[9] = put(ROWS, &keys[9], &values[9]);
+    db.core
+        .before_capture
+        .set(|buffer| {
+            buffer.trim().unwrap();
+            assert_eq!(buffer.stats().unwrap().resident_frames, 0);
+        })
+        .unwrap();
+    assert_eq!(db.commit(&writes).unwrap().csn.get(), 2);
+    let meta = db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata();
+    // The first leaf split creates page 2 as root. A later promotion
+    // proves we captured a split internal page, not just leaf siblings.
+    assert!(meta.root().get() > 2);
+    assert_eq!(
+        db.core.buffer.resident_free_pages().unwrap() + meta.next_page().get() as usize + 159,
+        FRAMES
+    );
+    assert_eq!(db.core.undo.durable_version().unwrap().get(), 1);
+    assert_eq!(
+        old.range(ROWS, &[], &[255]).unwrap(),
+        vec![(vec![0], prior.to_vec())]
+    );
+    drop(old);
+    let expected: Vec<_> = keys.into_iter().zip(values).collect();
+    let verify = |db: &ResidentDatabase| {
+        let reader = db.reader();
+        assert_eq!(reader.range(ROWS, &[], &[255]).unwrap(), expected);
+        // A sibling walk alone need not visit the promoted separators.
+        for (key, value) in &expected {
+            assert_eq!(reader.lookup(ROWS, key).unwrap().as_ref(), Some(value));
+        }
+    };
+    verify(&db);
+    drop(db);
+    crash(path, "replay-materialized");
+    let mut db = reopen(path).unwrap();
+    assert_eq!(
+        db.snapshot().object(ROWS).unwrap().unwrap().tree.metadata(),
+        meta
+    );
+    verify(&db);
+    db.rotate(u64::MAX).unwrap();
+    drop(db);
+    verify(&reopen(path).unwrap());
+}
+
+#[test]
 fn page_pressure_does_not_take_an_owner_or_destroy_the_prior_value() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
