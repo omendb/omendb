@@ -32,6 +32,77 @@ fn stale_objects_fail_before_installation_and_unrelated_writes_do_not() {
 }
 
 #[test]
+fn rejected_index_candidate_still_certifies_its_base_row() {
+    // Both counts scan the same unchanged index. Only the filtered count
+    // depends on the base row, even though it initially rejects that row.
+    for filtered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = ResidentDatabase::create(path).unwrap();
+        db.commit(&[put(INDEX, b"a", b"r"), put(ROWS, b"r", b"off")])
+            .unwrap();
+        drop(db);
+        let (db, device, wait, resume) = paused_store(path, "residual");
+        let expected_cut = if filtered { 2 } else { 3 };
+        let count = |view: &ResidentSnapshot<'_>| {
+            let entries = view.range(INDEX, b"a", b"b").unwrap();
+            assert_eq!(entries, vec![(b"a".to_vec(), b"r".to_vec())]);
+            entries
+                .iter()
+                .filter(|(_, key)| {
+                    !filtered || view.lookup(ROWS, key).unwrap().as_deref() == Some(b"on")
+                })
+                .count() as u8
+        };
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| db.commit(&[put(ROWS, b"r", b"on")]));
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 1);
+            let view = db.snapshot();
+            let n = count(&view);
+            assert_eq!(n, u8::from(!filtered));
+            let follower = scope.spawn(move || view.commit(&[put(CREATED, b"count", &[n])]));
+            wait_for_join(&db);
+            resume.send(()).unwrap();
+            assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), 4);
+            // Checkpoint the durable outcomes before the group is visible.
+            assert_eq!(db.checkpoint().unwrap().get(), expected_cut);
+            let pending = db.snapshot();
+            assert_eq!(pending.cut().get(), 1);
+            assert_eq!(pending.created_at(CREATED).unwrap(), None);
+            assert_eq!(count(&pending), n);
+            resume.send(()).unwrap();
+            assert_eq!(leader.join().unwrap().unwrap().csn.get(), 2);
+            let result = follower.join().unwrap();
+            if filtered {
+                assert!(matches!(result, Err(ResidentError::SerializationFailure)));
+            } else {
+                assert_eq!(result.unwrap().csn.get(), 3);
+            }
+        });
+        drop(device);
+        drop(db);
+        let db = reopen(path).unwrap();
+        let fresh = db.snapshot();
+        assert_eq!(fresh.cut().get(), expected_cut);
+        assert_eq!(
+            fresh.lookup(CREATED, b"count").unwrap(),
+            (!filtered).then_some(vec![1])
+        );
+        let n = count(&fresh);
+        assert_eq!(n, 1);
+        let pos = fresh.commit(&[put(CREATED, b"count", &[n])]).unwrap();
+        assert_eq!(pos.csn.get(), expected_cut + 1);
+        drop(db);
+        let db = reopen(path).unwrap();
+        assert_eq!(db.snapshot().cut(), pos.csn);
+        assert_eq!(
+            db.snapshot().lookup(CREATED, b"count").unwrap(),
+            Some(vec![1])
+        );
+    }
+}
+
+#[test]
 fn final_slot_conflict_drains_without_a_new_installation_grant() {
     let dir = tempfile::tempdir().unwrap();
     let db = ResidentDatabase::create(dir.path()).unwrap();
