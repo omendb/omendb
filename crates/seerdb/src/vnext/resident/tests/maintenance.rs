@@ -255,16 +255,19 @@ fn impossible_and_live_set_pressure_do_not_publish_a_useless_epoch() {
     assert_eq!(db.snapshot().lookup(ROWS, &keys[29]).unwrap(), Some(value));
 }
 
+fn single_write_limits() -> ResidentLimits {
+    ResidentLimits {
+        pinned_wal_bytes: Layout::Standard.install_bytes(2 * FRAMES.ilog2() as usize + 3)
+            + redo::OUTCOME,
+        ..ResidentLimits::default()
+    }
+}
+
 #[test]
-fn checkpoint_only_for_releasable_debt_and_rotation_wins_combined_pressure() {
+fn checkpoint_only_for_releasable_debt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let single = Layout::Standard.install_bytes(2 * FRAMES.ilog2() as usize + 3) + redo::OUTCOME;
-    let limits = ResidentLimits {
-        pinned_wal_bytes: single,
-        ..ResidentLimits::default()
-    };
-    let mut db = ResidentDatabase::create_with_limits(path, limits).unwrap();
+    let mut db = ResidentDatabase::create_with_limits(path, single_write_limits()).unwrap();
     let writes = [put(ROWS, b"r", b"v")];
     db.commit_with_maintenance(&writes, 0).unwrap();
     let old = db.reader();
@@ -284,24 +287,70 @@ fn checkpoint_only_for_releasable_debt_and_rotation_wins_combined_pressure() {
     assert_eq!(old.cut().get(), 1);
     drop(old);
     drop(db);
-    let db = reopen(path).unwrap();
-    for _ in 2..MAX_INSTALLS {
-        db.commit(&writes).unwrap();
+    assert_eq!(reopen(path).unwrap().snapshot().cut(), pos.csn);
+}
+
+#[test]
+fn combined_pressure_retries_rotation_then_checkpoints_with_a_retired_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = ResidentDatabase::create(path).unwrap();
+    for _ in 0..MAX_INSTALLS {
+        db.commit(&[put(ROWS, b"r", b"v")]).unwrap();
     }
     drop(db);
-    let mut db = after_release(|| ResidentDatabase::open_with_limits(path, limits)).unwrap();
+    let mut db =
+        after_release(|| ResidentDatabase::open_with_limits(path, single_write_limits())).unwrap();
+    let reader = db.reader();
     let before = selected(path);
-    let Err(ResidentError::CopyPressure { required }) = db.commit_with_maintenance(&writes, 0)
-    else {
+    let debt = db.pressure().pinned_wal_bytes.unwrap();
+    assert!(debt > 0);
+    let next = [put(ROWS, b"other", b"first")];
+    let Err(ResidentError::CopyPressure { required }) = db.commit_with_maintenance(&next, 0) else {
         panic!("expected rotation budget")
     };
+    checkpoint::DENY_EXTENTS.set(true);
+    let refused = db.commit_with_maintenance(&next, required);
+    checkpoint::DENY_EXTENTS.set(false);
+    assert!(matches!(refused, Err(ResidentError::Io(e)) if e.kind() == io::ErrorKind::StorageFull));
     assert_eq!(selected(path), before);
-    let pos = db.commit_with_maintenance(&writes, required).unwrap();
+    assert_eq!(db.pressure().pinned_wal_bytes, Some(debt));
+    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS);
+    assert_eq!(db.snapshot().lookup(ROWS, b"other").unwrap(), None);
+    let pos = db.commit_with_maintenance(&next, required).unwrap();
     assert_eq!((pos.csn.get(), pos.lsn.segment()), (MAX_INSTALLS + 1, 1));
+
+    // The retired reader blocks another rotation, not a WAL-only checkpoint.
+    let successor = selected(path);
+    let update = [put(ROWS, b"other", b"second")];
+    let Err(ResidentError::CopyPressure { required }) = db.commit_with_maintenance(&update, 0)
+    else {
+        panic!("expected successor checkpoint budget")
+    };
+    assert_eq!(selected(path), successor);
+    let pos = db.commit_with_maintenance(&update, required).unwrap();
+    assert_eq!((pos.csn.get(), pos.lsn.segment()), (MAX_INSTALLS + 2, 1));
+    assert_ne!(selected(path), successor);
+    assert_eq!(reader.lookup(ROWS, b"r").unwrap(), Some(b"v".to_vec()));
+    assert_eq!(reader.lookup(ROWS, b"other").unwrap(), None);
+    drop(reader);
     drop(db);
+    let mut db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut().get(), MAX_INSTALLS + 2);
     assert_eq!(
-        reopen(path).unwrap().snapshot().cut().get(),
-        MAX_INSTALLS + 1
+        db.snapshot().lookup(ROWS, b"other").unwrap(),
+        Some(b"second".to_vec())
+    );
+    let pos = db
+        .commit_with_maintenance(&[put(ROWS, b"other", b"third")], 0)
+        .unwrap();
+    assert_eq!(pos.csn.get(), MAX_INSTALLS + 3);
+    drop(db);
+    let db = reopen(path).unwrap();
+    assert_eq!(db.snapshot().cut(), pos.csn);
+    assert_eq!(
+        db.snapshot().lookup(ROWS, b"other").unwrap(),
+        Some(b"third".to_vec())
     );
 }
 
