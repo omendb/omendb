@@ -271,8 +271,7 @@ pub(super) fn execute_update(
     for row in rows {
         transaction.check_operation_control()?;
         if let Some((from_table, combined_columns)) = &from_scope {
-            // FROM-mode rows never fall through to the single-table
-            // walker: an unmatched target row is simply not updated.
+            let mut matched = false;
             let from_rows = transaction.scan(database, from_table.id, usize::MAX)?;
             for source_row in &from_rows {
                 transaction.check_operation_control()?;
@@ -285,29 +284,14 @@ pub(super) fn execute_update(
                     combined_columns,
                     params,
                 )? {
-                    let updated = apply_assignments(
-                        database,
-                        transaction,
-                        table,
-                        &assignments,
-                        &row,
-                        params,
-                    )?;
-                    if let Some((_, positions)) = &returning_plan {
-                        returned_rows.push(
-                            positions
-                                .iter()
-                                .map(|p| updated.values[*p].clone())
-                                .collect(),
-                        );
-                    }
-                    affected += 1;
+                    matched = true;
                     break;
                 }
             }
-            continue;
-        }
-        if !row_matches(
+            if !matched {
+                continue;
+            }
+        } else if !row_matches(
             update.selection.as_ref(),
             &row,
             table,
@@ -316,7 +300,7 @@ pub(super) fn execute_update(
         )? {
             continue;
         }
-        let updated = apply_assignments(database, transaction, table, &assignments, &row, params)?;
+        let updated = apply_assignments(database, table, &assignments, &row, params)?;
         if let Some((_, positions)) = &returning_plan {
             returned_rows.push(
                 positions
@@ -398,7 +382,6 @@ fn assignment_operand(
 
 fn apply_assignments(
     database: &RelationalDatabase,
-    transaction: &mut RelationalDatabaseTransaction,
     table: &TableDefinition,
     assignments: &[(usize, &sqlparser::ast::Expr)],
     row: &Row,
@@ -428,7 +411,6 @@ fn apply_assignments(
             ));
         }
     }
-    transaction.update(database, table.id, updated.clone())?;
     Ok(updated)
 }
 

@@ -820,6 +820,47 @@ fn serializable_certification_lets_read_only_transactions_commit() {
 }
 
 #[test]
+fn heap_updates_preserve_identity_but_same_transaction_reinsertion_does_not() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("heap-identity");
+    let mut db = RelationalDatabase::create(config(&path)).unwrap();
+    db.execute_sql("CREATE TABLE items (n BIGINT)").unwrap();
+    db.execute_sql("CREATE INDEX items_n ON items (n)").unwrap();
+    db.execute_sql("CREATE TABLE sources (v BIGINT)").unwrap();
+    db.execute_sql("INSERT INTO sources VALUES (2), (2)")
+        .unwrap();
+    let table = omendb::TableId(1);
+    let (replacement, _) = db
+        .transaction(|db, tx| {
+            tx.execute_sql(db, "INSERT INTO items VALUES (1)")?;
+            let original = tx.scan(db, table, 2)?[0].primary;
+            for (sql, expected) in [
+                ("UPDATE items SET n = n + 1 WHERE n = 1 RETURNING n", 2),
+                (
+                    "UPDATE items SET n = n + 1 FROM sources WHERE items.n = sources.v RETURNING n",
+                    3,
+                ),
+            ] {
+                let result = tx.execute_sql(db, sql)?;
+                assert_eq!(result.rows, vec![vec![Value::I64(expected)]]);
+                assert_eq!(tx.scan(db, table, 2)?[0].primary, original);
+            }
+            tx.execute_sql(db, "DELETE FROM items WHERE n = 3")?;
+            tx.execute_sql(db, "INSERT INTO items VALUES (3)")?;
+            let rows = tx.scan(db, table, 2)?;
+            assert_eq!(rows.len(), 1);
+            assert_ne!(rows[0].primary, original);
+            Ok(rows)
+        })
+        .unwrap();
+    db.close().unwrap();
+    let mut db = RelationalDatabase::open(config(&path)).unwrap();
+    assert_eq!(db.scan(table, 2).unwrap(), replacement);
+    let result = db.execute_sql("SELECT n FROM items WHERE n = 3").unwrap();
+    assert_eq!(result.rows, vec![vec![Value::I64(3)]]);
+}
+
+#[test]
 fn heap_tables_store_update_delete_and_reopen_without_collisions() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let database_path = directory.path().join("heap-db");

@@ -41,6 +41,11 @@ The wire suite exercises the supported bounded SQL overlap, including:
   self-referencing tables, and schema-qualified public names exercised against
   the seeded durable catalog.
 
+`UPDATE` cannot change a primary-key value. Tables without a primary key
+use hidden row IDs. A transaction can allocate at most 2²⁴ such IDs across
+all tables. Once the database transaction ID reaches 2⁴⁰, inserts into
+these tables fail rather than reuse an ID.
+
 Explicit window frames, named windows, GROUPING SETS and general index
 expressions are unsupported. Window functions operate before LIMIT/OFFSET;
 ordered default frames end at the last peer. Arithmetic expression indexes

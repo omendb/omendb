@@ -673,6 +673,21 @@ impl DirectSeerStore {
     }
 }
 
+// The existing heap key reserves 40 bits for the transaction and 24 for
+// its insert ordinal. Neither field may spill into another row's key.
+fn heap_identity(table: TableId, txn: u64, ordinal: u64) -> Result<Key> {
+    const STRIDE: u64 = 1 << 24;
+    let base = txn.checked_mul(STRIDE).ok_or_else(|| {
+        DbError::InvalidState("heap transaction identity space exhausted".to_owned())
+    })?;
+    if ordinal >= STRIDE {
+        return Err(DbError::InvalidState(
+            "heap insert limit reached; split inserts across transactions".to_owned(),
+        ));
+    }
+    Ok(Key::new(table.0, base | ordinal))
+}
+
 /// An explicit multi-operation transaction over the direct store's mapped
 /// trees. Reads resolve at one fixed snapshot and observe the transaction's
 /// own staged writes; `commit` publishes every staged row, index, and catalog
@@ -861,25 +876,15 @@ impl DirectTransaction {
             .collect()
     }
 
-    /// Stage a row insert plus its derived index entries; uniqueness is
-    /// checked against the snapshot and this transaction's staged state.
-    /// Allocate one engine-owned identity for a heap (primary-key-less)
-    /// table insert. The durable transaction ID provides cross-restart
-    /// uniqueness; the low bits distinguish rows within one transaction.
+    /// Allocate one engine-owned identity for a heap table insert.
     pub(crate) fn next_heap_identity(&mut self, table: TableId) -> Result<Key> {
-        let txn = self.transaction.id().get();
-        let ordinal = self.heap_inserts;
-        self.heap_inserts = ordinal
-            .checked_add(1)
-            .ok_or_else(|| DbError::InvalidState("heap insert ordinal exhausted".to_owned()))?;
-        if ordinal >= 1 << 24 {
-            return Err(DbError::InvalidState(
-                "one transaction stages more heap rows than identities allow; use smaller INSERT statements".to_owned(),
-            ));
-        }
-        Ok(Key::new(table.0, (txn << 24) | ordinal))
+        let key = heap_identity(table, self.transaction.id().get(), self.heap_inserts)?;
+        self.heap_inserts += 1;
+        Ok(key)
     }
 
+    /// Stage a row insert plus its derived index entries; uniqueness is
+    /// checked against the snapshot and this transaction's staged state.
     pub(crate) fn insert(&mut self, table: TableId, row: Row) -> Result<()> {
         let definition = self.catalog.table(table)?.clone();
         row.validate(&definition)?;
@@ -1723,6 +1728,18 @@ mod tests {
     use crate::IndexKeyPart;
     use crate::{ColumnDefinition, ColumnType, Key, Value};
     use tempfile::tempdir;
+
+    #[test]
+    fn heap_identity_rejects_overflow_of_either_field() {
+        let table = TableId(7);
+        assert_eq!(
+            heap_identity(table, (1 << 40) - 1, (1 << 24) - 1).unwrap(),
+            Key::new(7, u64::MAX)
+        );
+        assert!(heap_identity(table, 1 << 40, 0).is_err());
+        assert!(heap_identity(table, (1 << 40) + 1, 0).is_err());
+        assert!(heap_identity(table, 1, 1 << 24).is_err());
+    }
 
     fn table() -> TableDefinition {
         TableDefinition {
